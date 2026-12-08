@@ -424,9 +424,17 @@ impl SymbolResolver {
             {
                 return false;
             }
-            elf.section_headers
-                .get(sym.st_shndx)
-                .is_some_and(|sh| (sh.sh_flags & (goblin::elf::section_header::SHF_EXECINSTR as u64)) != 0)
+            if let Some(sh) = elf.section_headers.get(sym.st_shndx) {
+                (sh.sh_flags & (goblin::elf::section_header::SHF_EXECINSTR as u64)) != 0
+            } else {
+                // 节头表被丢弃或被 dump 工具截断（如仅保留合成节头）时，回退按 PT_LOAD 可执行段 (PF_X) 判定
+                elf.program_headers.iter().any(|ph| {
+                    ph.p_type == goblin::elf::program_header::PT_LOAD
+                        && (ph.p_flags & goblin::elf::program_header::PF_X) != 0
+                        && sym.st_value >= ph.p_vaddr
+                        && sym.st_value < ph.p_vaddr.saturating_add(ph.p_memsz)
+                })
+            }
         };
         let valid_sym_name = |name: &str| !name.starts_with('$') && !name.starts_with(".L");
         // 第一遍：优先载入全部 STT_FUNC / STT_GNU_IFUNC（避免 STB_LOCAL 的 STT_NOTYPE 局部标签遮盖真实函数名）

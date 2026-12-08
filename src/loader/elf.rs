@@ -27,6 +27,7 @@ struct DynamicRepair {
     old_offset: u64,
     new_offset: u64,
     old_filesz: u64,
+    old_memsz: u64,
     new_filesz: u64,
     dynamic_vaddr: u64,
 }
@@ -126,9 +127,14 @@ fn apply_elf_repairs(bytes: &mut [u8], plan: &ElfRepairPlan) {
                 if let Some(sz_field) = ph_base.checked_add(0x20) {
                     write_u64_le(bytes, sz_field, dyn_rep.new_filesz);
                 }
+                if dyn_rep.new_filesz > dyn_rep.old_memsz {
+                    if let Some(memsz_field) = ph_base.checked_add(0x28) {
+                        write_u64_le(bytes, memsz_field, dyn_rep.new_filesz);
+                    }
+                }
             }
         }
-        // 若节表仍保留，同步 `.dynamic` section header，避免按 section 读取时仍指向残缺副本。
+        // 若节表仍保留，同步 `.dynamic` section header，避免按 section 读取时仍指向残缺副本或保留过期 sh_size。
         if let (Some(shoff), Some(shnum), Some(shentsize)) = (
             read_u64_le(bytes, 0x28).and_then(|v| usize::try_from(v).ok()),
             read_u16_le(bytes, 0x3c),
@@ -159,10 +165,8 @@ fn apply_elf_repairs(bytes: &mut [u8], plan: &ElfRepairPlan) {
                         if let Some(off_f) = base.checked_add(0x18) {
                             write_u64_le(bytes, off_f, dyn_rep.new_offset);
                         }
-                        if dyn_rep.new_filesz != dyn_rep.old_filesz {
-                            if let Some(sz_f) = base.checked_add(0x20) {
-                                write_u64_le(bytes, sz_f, dyn_rep.new_filesz);
-                            }
+                        if let Some(sz_f) = base.checked_add(0x20) {
+                            write_u64_le(bytes, sz_f, dyn_rep.new_filesz);
                         }
                     }
                 }
@@ -185,10 +189,20 @@ fn analyze_elf_repairs(bytes: &[u8]) -> ElfRepairPlan {
     if analyze_section_table_unusable(bytes) {
         plan.drop_section_table = true;
     } else {
-        plan.shstrndx = analyze_shstrndx(bytes);
+        match analyze_shstrndx(bytes) {
+            ShstrndxAction::Keep => {}
+            ShstrndxAction::Set(idx) => plan.shstrndx = Some(idx),
+            ShstrndxAction::DropSectionTable => plan.drop_section_table = true,
+        }
     }
     plan.dynamic = analyze_dynamic(bytes);
     plan
+}
+
+enum ShstrndxAction {
+    Keep,
+    Set(u16),
+    DropSectionTable,
 }
 
 /// section header 表本身不可用时返回 true（此时清空 `e_shoff/e_shnum/e_shstrndx` 最安全）。
@@ -199,7 +213,7 @@ fn analyze_section_table_unusable(bytes: &[u8]) -> bool {
     let Some(shnum) = read_u16_le(bytes, 0x3c) else {
         return false;
     };
-    if shnum == 0 {
+    if shoff == 0 && shnum == 0 {
         return false;
     }
     let Some(shentsize) = read_u16_le(bytes, 0x3a) else {
@@ -207,6 +221,31 @@ fn analyze_section_table_unusable(bytes: &[u8]) -> bool {
     };
     if usize::from(shentsize) != ELF64_SHDR_SIZE {
         return true;
+    }
+    if shnum == 0 {
+        // goblin 只要 e_shoff != 0 就会读取 shdr[0] 并按 shdr[0].sh_size 解释为扩展节数：
+        // 合法的 ELF64 扩展节表（ext_shnum > 0 且完整落于文件内）予以保留，否则丢弃残缺节表。
+        let Some(sh0_end) = shoff.checked_add(ELF64_SHDR_SIZE as u64) else {
+            return true;
+        };
+        if sh0_end > bytes.len() as u64 {
+            return true;
+        }
+        let ext_shnum = usize::try_from(shoff)
+            .ok()
+            .and_then(|o| o.checked_add(0x20))
+            .and_then(|o| read_u64_le(bytes, o))
+            .unwrap_or(0);
+        if ext_shnum == 0 {
+            return true;
+        }
+        let Some(table_sz) = ext_shnum.checked_mul(ELF64_SHDR_SIZE as u64) else {
+            return true;
+        };
+        let Some(table_end) = shoff.checked_add(table_sz) else {
+            return true;
+        };
+        return table_end > bytes.len() as u64;
     }
     let Some(table_sz) = u64::from(shnum).checked_mul(ELF64_SHDR_SIZE as u64) else {
         return true;
@@ -217,32 +256,72 @@ fn analyze_section_table_unusable(bytes: &[u8]) -> bool {
     shoff == 0 || table_end > bytes.len() as u64
 }
 
+/// 校验 `shdr[0]` 是否可被 `goblin::elf::Elf::parse` 的 `get_strtab(&section_headers, 0)` 安全解析。
+/// 注意：goblin 对 `e_shstrndx == 0` 不会跳过 `section_headers[0]`，而是直接按 `shdr[0]` 的范围校验并解析 UTF-8！
+fn is_shdr0_strtab_safe(bytes: &[u8], shoff: u64) -> bool {
+    let Some(base) = usize::try_from(shoff).ok() else {
+        return false;
+    };
+    let Some(sh_type) = base.checked_add(4).and_then(|o| read_u32_le(bytes, o)) else {
+        return false;
+    };
+    let Some(addr) = base.checked_add(0x10).and_then(|o| read_u64_le(bytes, o)) else {
+        return false;
+    };
+    let Some(offset) = base.checked_add(0x18).and_then(|o| read_u64_le(bytes, o)) else {
+        return false;
+    };
+    let Some(size) = base.checked_add(0x20).and_then(|o| read_u64_le(bytes, o)) else {
+        return false;
+    };
+    if size == 0 {
+        return offset <= bytes.len() as u64;
+    }
+    if sh_type != goblin::elf::section_header::SHT_NOBITS && addr.checked_add(size).is_none() {
+        return false;
+    }
+    let Some(end) = offset.checked_add(size) else {
+        return false;
+    };
+    let (Ok(start_u), Ok(end_u)) = (usize::try_from(offset), usize::try_from(end)) else {
+        return false;
+    };
+    bytes
+        .get(start_u..end_u)
+        .is_some_and(|s| std::str::from_utf8(s).is_ok())
+}
+
 /// 若 `e_shstrndx` 指向的 section 不是合法 `SHT_STRTAB`，优先寻找真正的 `.shstrtab`（避开被 `sh_link` 引用的 `.dynstr`/`.strtab`）；
-/// 找不到时改为 `0` (`SHN_UNDEF`)，避免将 `.dynstr` 错绑为节名表。
-fn analyze_shstrndx(bytes: &[u8]) -> Option<u16> {
-    let shoff = read_u64_le(bytes, 0x28)?;
-    let shnum = read_u16_le(bytes, 0x3c)?;
-    let shstrndx = read_u16_le(bytes, 0x3e)?;
+/// 找不到时在 `shdr[0]` 安全的情况下改为 `0` (`SHN_UNDEF`)，否则直接丢弃损坏节表避免 `goblin` 解析 `shdr[0]` 失败。
+fn analyze_shstrndx(bytes: &[u8]) -> ShstrndxAction {
+    let (Some(shoff), Some(shnum), Some(shstrndx)) = (
+        read_u64_le(bytes, 0x28),
+        read_u16_le(bytes, 0x3c),
+        read_u16_le(bytes, 0x3e),
+    ) else {
+        return ShstrndxAction::Keep;
+    };
     if shnum == 0 || shoff == 0 {
-        return None;
+        return ShstrndxAction::Keep;
     }
     if shstrndx == 0 {
-        // 规范允许 SHN_UNDEF 表示没有 section 名称表。
-        return None;
-    }
-    // 兼容 ELF64 扩展节名表索引 SHN_XINDEX（真实索引在 shdr[0].sh_link）
-    if shstrndx == SHN_XINDEX {
+        // 标准 ELF 的 shdr[0] 全零，goblin 可安全得到空表；若 shdr[0] 已被篡改则继续尝试修复或丢弃节表
+        if is_shdr0_strtab_safe(bytes, shoff) {
+            return ShstrndxAction::Keep;
+        }
+    } else if shstrndx == SHN_XINDEX {
+        // 兼容 ELF64 扩展节名表索引 SHN_XINDEX（真实索引在 shdr[0].sh_link）
         let link = usize::try_from(shoff)
             .ok()
             .and_then(|o| o.checked_add(0x28))
             .and_then(|o| read_u32_le(bytes, o));
         if let Some(real_idx) = link.and_then(|l| u16::try_from(l).ok()) {
             if real_idx < shnum && is_valid_strtab_section(bytes, shoff, shnum, real_idx) {
-                return None;
+                return ShstrndxAction::Keep;
             }
         }
     } else if shstrndx < shnum && is_valid_strtab_section(bytes, shoff, shnum, shstrndx) {
-        return None;
+        return ShstrndxAction::Keep;
     }
 
     // 收集被其他节（如 SHT_DYNAMIC / SHT_DYNSYM / SHT_SYMTAB）通过 sh_link 引用的字符串表，避免错选 .dynstr / .strtab
@@ -274,11 +353,15 @@ fn analyze_shstrndx(bytes: &[u8]) -> Option<u16> {
                 || slice.windows(9).any(|w| w == b".dynamic\0")
                 || slice.windows(8).any(|w| w == b".rodata\0")
             {
-                return Some(idx);
+                return ShstrndxAction::Set(idx);
             }
         }
     }
-    Some(0)
+    if is_shdr0_strtab_safe(bytes, shoff) {
+        ShstrndxAction::Set(0)
+    } else {
+        ShstrndxAction::DropSectionTable
+    }
 }
 
 fn valid_strtab_slice(bytes: &[u8], shoff: u64, shnum: u16, index: u16) -> Option<&[u8]> {
@@ -292,8 +375,13 @@ fn valid_strtab_slice(bytes: &[u8], shoff: u64, shnum: u16, index: u16) -> Optio
     if read_u32_le(bytes, base.checked_add(4)?) != Some(SHT_STRTAB) {
         return None;
     }
+    let addr = read_u64_le(bytes, base.checked_add(0x10)?)?;
     let offset = read_u64_le(bytes, base.checked_add(0x18)?)?;
     let size = read_u64_le(bytes, base.checked_add(0x20)?)?;
+    // 与 goblin check_size_with_opts 保持一致：非空非 NOBITS 节的 sh_addr + sh_size 不可溢出
+    if size > 0 {
+        addr.checked_add(size)?;
+    }
     let end = offset.checked_add(size)?;
     let start_u = usize::try_from(offset).ok()?;
     let end_u = usize::try_from(end).ok()?;
@@ -362,7 +450,8 @@ fn analyze_dynamic(bytes: &[u8]) -> Option<DynamicRepair> {
                 filesz: p_filesz,
                 memsz: p_memsz,
             });
-        } else if p_type == goblin::elf::program_header::PT_DYNAMIC {
+        } else if p_type == goblin::elf::program_header::PT_DYNAMIC && dynamic.is_none() {
+            // 与 goblin::elf::Dynamic::parse 一致：只取首个 PT_DYNAMIC
             dynamic = Some((i, p_offset, p_vaddr, p_filesz, p_memsz));
         }
     }
@@ -393,20 +482,19 @@ fn analyze_dynamic(bytes: &[u8]) -> Option<DynamicRepair> {
         if avail < 16 {
             continue;
         }
-        // 先按原 p_filesz 校验（不改变表尺寸）；若原 p_filesz 被截断或为 0，则退回到 p_memsz / 段剩余空间扫描到 DT_NULL
-        let found_sz = if current_filesz >= 16
+        // 依次按原 p_filesz -> 原 p_memsz -> 段剩余空间（上限 64 KiB）链式回退扫描到 DT_NULL，
+        // 彻底覆盖 p_filesz 与 p_memsz 同时被截断（或为 0）的 dump 样本
+        let fallback_scan = avail.min(64 * 1024);
+        let found_sz = (current_filesz >= 16
             && current_filesz <= avail
-            && looks_like_complete_dynamic(bytes, &loads, candidate, current_filesz).is_some()
-        {
-            Some(current_filesz)
-        } else {
-            let max_scan = if current_memsz >= 16 && current_memsz <= avail {
-                current_memsz
-            } else {
-                avail.min(64 * 1024)
-            };
-            looks_like_complete_dynamic(bytes, &loads, candidate, max_scan)
-        };
+            && looks_like_complete_dynamic(bytes, &loads, candidate, current_filesz).is_some())
+        .then_some(current_filesz)
+        .or_else(|| {
+            (current_memsz >= 16 && current_memsz <= avail && current_memsz != current_filesz)
+                .then(|| looks_like_complete_dynamic(bytes, &loads, candidate, current_memsz))
+                .flatten()
+        })
+        .or_else(|| looks_like_complete_dynamic(bytes, &loads, candidate, fallback_scan));
         if let Some(new_filesz) = found_sz {
             if candidate == current_offset && new_filesz == current_filesz {
                 continue;
@@ -416,6 +504,7 @@ fn analyze_dynamic(bytes: &[u8]) -> Option<DynamicRepair> {
                 old_offset: current_offset,
                 new_offset: candidate,
                 old_filesz: current_filesz,
+                old_memsz: current_memsz,
                 new_filesz,
                 dynamic_vaddr,
             });
@@ -1044,7 +1133,8 @@ mod tests {
 
         let ph2 = 0x40 + 2 * ELF64_PHDR_SIZE;
         put_u64(&mut buf, ph2 + 8, fake_dyn_off as u64); // 篡改 PT_DYNAMIC.p_offset
-        put_u64(&mut buf, ph2 + 0x20, 0x20); // 截短 PT_DYNAMIC.p_filesz
+        put_u64(&mut buf, ph2 + 0x20, 0x20); // 同时截短 PT_DYNAMIC.p_filesz 与 p_memsz
+        put_u64(&mut buf, ph2 + 0x28, 0x20);
         let sh3 = 0x900 + 3 * ELF64_SHDR_SIZE;
         put_u64(&mut buf, sh3 + 0x18, fake_dyn_off as u64);
         put_u64(&mut buf, sh3 + 0x20, 0x20);
@@ -1055,6 +1145,7 @@ mod tests {
         let prepared = prepare_elf_bytes(&buf);
         assert_eq!(read_u64_le(&prepared, ph2 + 8), Some(0x600));
         assert_eq!(read_u64_le(&prepared, ph2 + 0x20), Some(0x70));
+        assert_eq!(read_u64_le(&prepared, ph2 + 0x28), Some(0x70));
         assert_eq!(read_u64_le(&prepared, sh3 + 0x18), Some(0x600));
         assert_eq!(read_u64_le(&prepared, sh3 + 0x20), Some(0x70));
         let elf = Elf::parse(&prepared).expect("repaired dynamic ELF should parse");
@@ -1068,6 +1159,37 @@ mod tests {
         assert_eq!(read_u64_le(&corrupt_sh, 0x28), Some(0));
         assert_eq!(read_u16_le(&corrupt_sh, 0x3c), Some(0));
         assert_eq!(read_u16_le(&corrupt_sh, 0x3e), Some(0));
+
+        // e_shnum == 0 但 e_shoff != 0 且指向越界/空 shdr[0]：必须丢弃节表，避免 goblin 报 BadOffset
+        let mut stale_shoff = build_synthetic_elf(false);
+        put_u16(&mut stale_shoff, 0x3c, 0);
+        put_u16(&mut stale_shoff, 0x3e, 0);
+        put_u64(&mut stale_shoff, 0x28, 0xffff_ff00);
+        let prepared_stale = prepare_elf_bytes(&stale_shoff);
+        assert_eq!(read_u64_le(&prepared_stale, 0x28), Some(0));
+        Elf::parse(&prepared_stale).expect("dropped stale e_shoff should parse");
+
+        // shdr[0] 非零且包含非 UTF-8 数据时，即使 e_shstrndx 为 99/0/1 也绝不可改写为 0 引发 goblin 失败，而应丢弃节表
+        for bad_idx in [0u16, 1, 99] {
+            let mut bad_sh0 = build_synthetic_elf(false);
+            let sh0 = 0x900usize;
+            put_u32(&mut bad_sh0, sh0 + 4, SHT_NOBITS);
+            put_u64(&mut bad_sh0, sh0 + 0x18, 0);
+            let total_len = bad_sh0.len() as u64;
+            put_u64(&mut bad_sh0, sh0 + 0x20, total_len);
+            put_u16(&mut bad_sh0, 0x3e, bad_idx);
+            let prep = prepare_elf_bytes(&bad_sh0);
+            assert_eq!(read_u64_le(&prep, 0x28), Some(0), "bad_idx={bad_idx}");
+            Elf::parse(&prep).expect("unsafe shdr[0] should drop section table and parse");
+        }
+
+        // sh_addr + sh_size 溢出（goblin check_size_with_opts 会报错）：必须触发修复
+        let mut overflow_shstr = build_synthetic_elf(true);
+        let sh4 = 0x900 + 4 * ELF64_SHDR_SIZE;
+        put_u64(&mut overflow_shstr, sh4 + 0x10, u64::MAX);
+        let prep_ovf = prepare_elf_bytes(&overflow_shstr);
+        assert_eq!(read_u16_le(&prep_ovf, 0x3e), Some(0));
+        Elf::parse(&prep_ovf).expect("overflowing sh_addr strtab should be repaired");
     }
 
     #[test]
@@ -1093,19 +1215,52 @@ mod tests {
             assert!(!elf.dynsyms.is_empty());
             assert!(!elf.libraries.is_empty());
 
-            // 验证映射进 Guest 内存的 ELF Header 保持原始磁盘字节未被修改
+            // 验证映射进 Guest 内存的 ELF Header 与 Program Header 表保持原始磁盘字节未被修改
             let mut emu = crate::emulator::AndroidEmulator::builder().build().unwrap();
             let loaded = emu
                 .load_library_with_init(sample, false)
                 .expect("load sample");
-            let guest_ehdr = emu
+            let header_and_phdrs = ELF64_EHDR_SIZE + usize::from(loaded.phnum) * ELF64_PHDR_SIZE;
+            let guest_hdr = emu
                 .uc()
-                .mem_read_as_vec(loaded.base_addr, ELF64_EHDR_SIZE)
+                .mem_read_as_vec(loaded.base_addr, header_and_phdrs)
                 .unwrap();
             assert_eq!(
-                guest_ehdr.as_slice(),
-                &raw[..ELF64_EHDR_SIZE],
-                "{sample} 映射进 Guest 内存的 ELF Header 必须与原始文件字节 100% 一致"
+                guest_hdr.as_slice(),
+                &raw[..header_and_phdrs],
+                "{sample} 映射进 Guest 内存的 ELF Header + PHDR 表必须与原始文件字节 100% 一致"
+            );
+        }
+
+        // 验证 SymbolResolver 在合成/截断节表样本上能按 PT_LOAD PF_X 回退恢复 STT_NOTYPE 可执行符号
+        if Path::new("samples/libDexHelper.so").exists() {
+            let raw = fs::read("samples/libDexHelper.so").unwrap();
+            let prep = prepare_elf_bytes(&raw);
+            let elf = Elf::parse(&prep).unwrap();
+            let notype_exec = elf
+                .dynsyms
+                .iter()
+                .find(|s| {
+                    s.st_type() == 0
+                        && s.st_value != 0
+                        && elf
+                            .dynstrtab
+                            .get_at(s.st_name)
+                            .is_some_and(|n| n.starts_with("fault_arm64") || n.starts_with("nop_arm64"))
+                })
+                .expect("expected STT_NOTYPE exec symbol in libDexHelper.so");
+            let sym_name = elf.dynstrtab.get_at(notype_exec.st_name).unwrap();
+            let mut resolver = crate::tracer::SymbolResolver::default();
+            let count = resolver
+                .load_elf(Path::new("samples/libDexHelper.so"), Some(0x4000_0000))
+                .expect("SymbolResolver load libDexHelper.so");
+            assert!(count >= 800);
+            let resolved = resolver
+                .resolve_symbol(0x4000_0000 + notype_exec.st_value)
+                .unwrap_or_default();
+            assert!(
+                resolved.contains(sym_name),
+                "PF_X 回退应成功解析 STT_NOTYPE 符号 `{sym_name}`，实际={resolved}"
             );
         }
     }
