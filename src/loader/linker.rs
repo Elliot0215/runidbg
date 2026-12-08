@@ -15,7 +15,8 @@ use crate::backend::CpuBackend;
 use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
 use crate::error::{EmuError, EmuResult};
 use crate::loader::elf::{
-    compute_phdr_vaddr, extract_dynsyms, extract_init_array, map_pt_load_segments, LoadedModule,
+    compute_phdr_vaddr, extract_dynsyms, extract_init_array, map_pt_load_segments,
+    prepare_elf_bytes, LoadedModule,
 };
 use crate::loader::trampoline::{HleBuiltin, TrampolineTable};
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
@@ -431,7 +432,10 @@ impl DynamicLinker {
         inserted_keys: &mut Vec<String>,
         inserted_aliases: &mut Vec<String>,
     ) -> EmuResult<()> {
-        let elf = Elf::parse(&bytes)?;
+        // 兼容被加壳/内存转储工具篡改元数据的 ELF（如 e_shstrndx 指向整文件 NOBITS 段或 PT_DYNAMIC 指向截断副本）：
+        // 仅向 Elf::parse 提供修补后的视图，PT_LOAD 映射保持原始 bytes 原样以防触发壳内头自校验。
+        let prepared = prepare_elf_bytes(&bytes);
+        let elf = Elf::parse(&prepared)?;
         if !elf.is_64 || elf.header.e_machine != EM_AARCH64 {
             return Err(EmuError::InvalidElf(format!(
                 "模块 `{name}` 非 64 位 AArch64 ELF"
@@ -552,11 +556,16 @@ impl DynamicLinker {
         }
 
         // 后序记录：依赖先重定位/初始化，本模块后重定位/初始化
+        // StagedModule.bytes 仅用于 Phase 2a/2b 重新 Elf::parse，存入已修补视图（合法 ELF 零拷贝移动原始 bytes）
+        let parse_bytes = match prepared {
+            std::borrow::Cow::Borrowed(_) => bytes,
+            std::borrow::Cow::Owned(repaired) => repaired,
+        };
         self.load_order.push(name.clone());
         staged.push(StagedModule {
             name,
             base_addr,
-            bytes,
+            bytes: parse_bytes,
         });
         Ok(())
     }
