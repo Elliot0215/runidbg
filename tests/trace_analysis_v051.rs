@@ -1035,3 +1035,348 @@ fn test_crypto_scan_detects_unaligned_rc4_and_high_offset_aes_sbox() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_desktop_single_insn_jni_stub_funcs_detection() {
+    use runidbg_arm64_emu_tracer::loader::trampoline::HleBuiltin;
+    use runidbg_arm64_emu_tracer::tracer::TraceModuleInfo;
+
+    let dir = make_temp_dir("desktop_jni_stub");
+    let idx_path = dir.join("trace.idx");
+    let ext_path = dir.join("trace.ext");
+
+    let mut emu = AndroidEmulator::builder()
+        .package_name("com.test.jni.stub")
+        .build()
+        .unwrap();
+
+    let code_base = 0x4000_0000u64;
+    let data_base = 0x4010_0000u64;
+    let vm_ptr = emu.jni().java_vm_ptr();
+    emu.uc_mut()
+        .mem_map(
+            code_base,
+            0x4000,
+            unicorn_engine::unicorn_const::Prot::READ | unicorn_engine::unicorn_const::Prot::EXEC,
+        )
+        .unwrap();
+    emu.uc_mut()
+        .mem_map(
+            data_base,
+            0x4000,
+            unicorn_engine::unicorn_const::Prot::READ | unicorn_engine::unicorn_const::Prot::WRITE,
+        )
+        .unwrap();
+    // data_base + 0x00: "java/lang/String\0"
+    // data_base + 0x20: "foo\0"
+    // data_base + 0x30: "()V\0"
+    // data_base + 0x40: JNINativeMethod { name, sig, fnPtr }
+    // data_base + 0x80: 2 级虚表（测试负例：指向用户 1-insn 虚函数与 HLE memset 跳板）
+    emu.uc_mut()
+        .mem_write(data_base, b"java/lang/String\0")
+        .unwrap();
+    emu.uc_mut().mem_write(data_base + 0x20, b"foo\0").unwrap();
+    emu.uc_mut().mem_write(data_base + 0x30, b"()V\0").unwrap();
+    let method_struct = data_base + 0x40;
+    emu.uc_mut()
+        .mem_write(method_struct, &(data_base + 0x20).to_le_bytes())
+        .unwrap();
+    emu.uc_mut()
+        .mem_write(method_struct + 8, &(data_base + 0x30).to_le_bytes())
+        .unwrap();
+    emu.uc_mut()
+        .mem_write(method_struct + 16, &(code_base + 0x1000).to_le_bytes())
+        .unwrap();
+
+    let memset_addr = emu
+        .register_hle_builtin("memset", HleBuiltin::Memset)
+        .expect("register memset");
+    // 构造对象 obj @ data_base+0x80 -> vtable @ data_base+0x90:
+    //   vtable[+0x30] = user_noop_virtual (1-insn ret 在 code_base+0x200)
+    //   vtable[+0x38] = HLE memset 跳板 (TRAMPOLINE_BASE，且 +0x38 恰好对应 JNIEnv::DefineClass 槽位)
+    let fake_obj = data_base + 0x80;
+    let fake_vtable = data_base + 0x90;
+    let user_noop_pc = code_base + 0x200;
+    emu.uc_mut()
+        .mem_write(fake_obj, &fake_vtable.to_le_bytes())
+        .unwrap();
+    emu.uc_mut()
+        .mem_write(fake_vtable + 0x30, &user_noop_pc.to_le_bytes())
+        .unwrap();
+    emu.uc_mut()
+        .mem_write(fake_vtable + 0x38, &memset_addr.to_le_bytes())
+        .unwrap();
+    // 在 code_base + 0x200 放置用户 1-insn 虚函数 `ret`
+    emu.uc_mut()
+        .mem_write(user_noop_pc, &0xD65F_03C0u32.to_le_bytes())
+        .unwrap();
+
+    // 覆盖 6 个场景：
+    // 1. `BL get_env_helper` 透传 X2=0x10006 -> JavaVM::GetEnv (+0x30)
+    // 2. 间隔 >32 条不写 X2 的指令后，保持 X2=0x10006 不变直接调用 JNIEnv::FindClass (+0x30, 栈槽重载 X0)，真正触发 x2_fresh==false
+    // 3. 在 nested_jni 内部继续调用 JNIEnv::GetJavaVM (+0x6d8) 与 JNIEnv::RegisterNatives (+0x6b8) 并返回 jclass，验证 skip_stub_ret_idx 不误弹子函数栈帧
+    // 4. 负例 A：通过 2 级虚表 +0x30 调用用户 1-insn 虚函数 `user_noop_pc`（不得误判为 JNIEnv::FindClass）
+    // 5. 负例 B：通过 2 级虚表 +0x38 调用 HLE `memset` 跳板（不得误判为 JNIEnv::DefineClass 或丢弃 HLE::memset）
+    let asm = r#"
+        stp x29, x30, [sp, #-0x50]!
+        mov x29, sp
+        mov x19, x0
+        mov x20, x1
+        mov x21, x2
+        mov x22, x3
+
+        // 1. 经由 wrapper `BL get_env_helper` 透传 X2=0x10006 调用 JavaVM::GetEnv
+        add x1, sp, #0x28
+        mov w2, #6
+        movk w2, #1, lsl #16
+        bl get_env_helper
+
+        // 2. 插入 45 条不写 X2 的算术指令后，在 X2 仍等于 0x10006 且无任何中间调用的情况下直接调用 JNIEnv::FindClass (+0x30)
+        //    （验证 >32 条指令回溯跨越 pad_loop 命中 get_env_helper 的 RET -> x2_fresh = false -> 准确识别为 JNIEnv::FindClass！）
+        mov w9, #0
+    pad_loop:
+        add w9, w9, #1
+        cmp w9, #15
+        b.lt pad_loop
+
+        ldr x8, [sp, #0x28]
+        ldr x8, [x8]
+        ldr x8, [x8, #0x30]
+        ldr x0, [sp, #0x28]
+        mov x1, x20
+        blr x8
+        mov x23, x0
+
+        // 3. 嵌套子函数调用 GetJavaVM / RegisterNatives，并返回 FindClass 得到的 jclass
+        ldr x0, [sp, #0x28]
+        mov x1, x23
+        mov x2, x21
+        bl nested_jni
+        mov x23, x0
+
+        // 4. 负例 A：2 级虚表 +0x30 调用用户 1-insn `ret` 虚函数（X0 == obj）
+        mov x0, x22
+        ldr x8, [x0]
+        ldr x8, [x8, #0x30]
+        blr x8
+
+        // 5. 负例 B：2 级虚表 +0x38 调用 HLE memset(fake_obj, 0, 8) 跳板（X0 == fake_obj 满足 env==X0，验证不会被误判为 JNIEnv::DefineClass 且保留 HLE::memset）
+        mov x0, x22
+        mov x1, #0
+        mov x2, #8
+        ldr x8, [x0]
+        ldr x8, [x8, #0x38]
+        blr x8
+
+        mov x0, x23
+        ldp x29, x30, [sp], #0x50
+        ret
+
+    get_env_helper:
+        stp x29, x30, [sp, #-0x20]!
+        mov x29, sp
+        // 不改写 X2，直接透传调用者设置的 version=0x10006
+        ldr x8, [x0]
+        ldr x8, [x8, #0x30]
+        blr x8
+        ldp x29, x30, [sp], #0x20
+        ret
+
+    nested_jni:
+        stp x29, x30, [sp, #-0x40]!
+        mov x29, sp
+        str x0, [sp, #0x10]
+        str x1, [sp, #0x18]
+        str x2, [sp, #0x20]
+
+        // 3a. JNIEnv::GetJavaVM(env, &vm_out)
+        add x1, sp, #0x28
+        ldr x8, [x0]
+        ldr x8, [x8, #0x6d8]
+        blr x8
+
+        // 3b. JNIEnv::RegisterNatives(env, jclass, methods, 1)
+        ldr x8, [sp, #0x10]
+        ldr x8, [x8]
+        ldr x8, [x8, #0x6b8]
+        ldr x0, [sp, #0x10]
+        ldr x1, [sp, #0x18]
+        ldr x2, [sp, #0x20]
+        mov w3, #1
+        blr x8
+
+        // 返回 FindClass 得到的 jclass（校验 skip_stub_ret_idx 完整保留帧与返回值）
+        ldr x0, [sp, #0x18]
+        ldp x29, x30, [sp], #0x40
+        ret
+    "#;
+    let bytes = assemble(asm, code_base).expect("assemble desktop jni stub test");
+    emu.uc_mut().mem_write(code_base, &bytes).unwrap();
+
+    let mut tracer =
+        BinaryTracer::new_dual_mmap(&idx_path, &ext_path, 4096, 8192, TraceLevel::Full).unwrap();
+    tracer.set_modules(vec![TraceModuleInfo {
+        name: "libdummy.so".to_string(),
+        base: code_base,
+        size: 0x4000,
+    }]);
+    emu.set_tracer(tracer).unwrap();
+    let jclass_ret = emu
+        .call_address(code_base, &[vm_ptr, data_base, method_struct, fake_obj])
+        .expect("call desktop jni sequence");
+    emu.detach_tracer().unwrap();
+    assert_ne!(jclass_ret, 0, "FindClass 应返回非空 jclass");
+
+    let reader = TraceReader::open(&idx_path, Some(&ext_path)).unwrap();
+    let (report, resolver) = reader
+        .identify_functions(&FuncIdentifyOptions {
+            sort_by: FuncSortBy::FirstSeq,
+            ..Default::default()
+        })
+        .unwrap();
+    let summary = report.format_summary(&resolver);
+
+    for expected_jni in [
+        "JavaVM::GetEnv",
+        "JNIEnv::GetJavaVM",
+        "JNIEnv::FindClass",
+        "JNIEnv::RegisterNatives",
+    ] {
+        let hit = report
+            .external_calls
+            .iter()
+            .find(|e| e.kind == "jni" && e.name == expected_jni);
+        assert!(
+            hit.is_some_and(|e| e.call_count == 1),
+            "桌面端 1-insn JNI 桩应精确检出 1 次 {expected_jni}:\n{summary}"
+        );
+    }
+    assert!(
+        report
+            .external_calls
+            .iter()
+            .any(|e| e.kind == "hle" && e.name == "HLE::memset" && e.call_count == 1),
+        "通过 2 级虚表调用的 HLE::memset 不得被吞掉或误判为 JNI:\n{summary}"
+    );
+    assert!(
+        !report
+            .external_calls
+            .iter()
+            .any(|e| e.kind == "jni" && e.name == "JNIEnv::DefineClass"),
+        "HLE::memset (+0x38) 不得被误判为 JNIEnv::DefineClass:\n{summary}"
+    );
+    assert!(
+        report
+            .functions
+            .iter()
+            .any(|f| f.entry_pc == user_noop_pc && f.source == "blr" && f.total_insns == 1),
+        "用户模块内 1-insn 虚函数 user_noop_pc 必须保留为内部函数:\n{summary}"
+    );
+    assert!(
+        !report
+            .functions
+            .iter()
+            .any(|f| (0x1801_0000..0x1802_0000).contains(&f.entry_pc)),
+        "0x1801_xxxx 单指令 JNI 桩不应污染内部函数列表:\n{summary}"
+    );
+    // 验证 nested_jni 子函数未被 skip_stub_ret_idx 误弹，且其返回值与代码跨度未被 0x1801_xxxx 污染
+    let nested_fn = report
+        .functions
+        .iter()
+        .find(|f| f.source == "bl" && f.sample_ret == Some(jclass_ret))
+        .unwrap_or_else(|| panic!("应保留 nested_jni 子函数及其 jclass 返回值:\n{summary}"));
+    assert!(
+        nested_fn.code_min_pc >= code_base && nested_fn.code_max_pc < code_base + 0x4000,
+        "nested_jni 代码跨度不得被 0x1801_xxxx 污染: {nested_fn:?}"
+    );
+
+    // 回归测试：同时存在 `.modules` 且传入低于 0x1801_0000 的 `--base 0x1000_0000` 时，
+    // 0x1801_xxxx JNI 桩不得被无上界的 fallback_base 误判为已知模块内地址
+    let (report_low_base, resolver_low_base) = reader
+        .identify_functions(&FuncIdentifyOptions {
+            base_addr: 0x1000_0000,
+            sort_by: FuncSortBy::FirstSeq,
+            ..Default::default()
+        })
+        .unwrap();
+    let summary_low_base = report_low_base.format_summary(&resolver_low_base);
+    for expected_jni in [
+        "JavaVM::GetEnv",
+        "JNIEnv::GetJavaVM",
+        "JNIEnv::FindClass",
+        "JNIEnv::RegisterNatives",
+    ] {
+        assert!(
+            report_low_base
+                .external_calls
+                .iter()
+                .any(|e| e.kind == "jni" && e.name == expected_jni && e.call_count == 1),
+            "含 .modules 且 --base 低于 0x1801_0000 时仍应识别 {expected_jni}:\n{summary_low_base}"
+        );
+    }
+
+    // 负例校验：无 `.modules` 仅传 `--base` 时，用户 1-insn 虚函数依然不得被误判为 JNI，而 0x1801_xxxx JNI 桩仍可识别
+    let mod_sidecar = dir.join("trace.modules");
+    let _ = fs::remove_file(&mod_sidecar);
+    let reader_no_mod = TraceReader::open(&idx_path, Some(&ext_path)).unwrap();
+    let (report_no_mod, resolver_no_mod) = reader_no_mod
+        .identify_functions(&FuncIdentifyOptions {
+            base_addr: code_base,
+            sort_by: FuncSortBy::FirstSeq,
+            ..Default::default()
+        })
+        .unwrap();
+    let summary_no_mod = report_no_mod.format_summary(&resolver_no_mod);
+    assert!(
+        report_no_mod
+            .functions
+            .iter()
+            .any(|f| f.entry_pc == user_noop_pc && f.source == "blr"),
+        "无 .modules 仅传 --base 时用户 1-insn 虚函数不得被误吞为 JNI:\n{summary_no_mod}"
+    );
+    for expected_jni in [
+        "JavaVM::GetEnv",
+        "JNIEnv::GetJavaVM",
+        "JNIEnv::FindClass",
+        "JNIEnv::RegisterNatives",
+    ] {
+        assert!(
+            report_no_mod
+                .external_calls
+                .iter()
+                .any(|e| e.kind == "jni" && e.name == expected_jni && e.call_count == 1),
+            "无 .modules 时 0x1801_xxxx JNI 桩仍应识别 {expected_jni}:\n{summary_no_mod}"
+        );
+    }
+
+    // 截断边界测试：--max-seq 恰好截断在首个 JNI 桩 RET（GetEnv）上，仍应归类为 JavaVM::GetEnv 而非泄漏内部函数
+    let getenv_blr_seq = report
+        .external_calls
+        .iter()
+        .find(|e| e.name == "JavaVM::GetEnv")
+        .unwrap()
+        .first_idx as u32;
+    let (report_trunc, resolver_trunc) = reader
+        .identify_functions(&FuncIdentifyOptions {
+            max_seq: Some(getenv_blr_seq + 1),
+            ..Default::default()
+        })
+        .unwrap();
+    let summary_trunc = report_trunc.format_summary(&resolver_trunc);
+    assert!(
+        report_trunc
+            .external_calls
+            .iter()
+            .any(|e| e.kind == "jni" && e.name == "JavaVM::GetEnv"),
+        "截断在 JNI 桩 RET 上时仍应识别 JavaVM::GetEnv:\n{summary_trunc}"
+    );
+    assert!(
+        !report_trunc
+            .functions
+            .iter()
+            .any(|f| (0x1801_0000..0x1802_0000).contains(&f.entry_pc)),
+        "截断在 JNI 桩 RET 上时不得泄漏 0x1801_xxxx 内部函数:\n{summary_trunc}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

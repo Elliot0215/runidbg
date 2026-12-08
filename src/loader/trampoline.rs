@@ -778,6 +778,8 @@ impl TrampolineTable {
             prop_infos: self.prop_infos.clone(),
             last_dlerror: self.last_dlerror.clone(),
             lcg48_state: self.lcg48_state,
+            data_symbols: self.data_symbols.clone(),
+            next_data_addr: self.next_data_addr,
         }
     }
 
@@ -799,6 +801,8 @@ impl TrampolineTable {
         self.zlib_streams.clear();
         self.last_dlerror = snap.last_dlerror.clone();
         self.lcg48_state = snap.lcg48_state;
+        self.data_symbols = snap.data_symbols.clone();
+        self.next_data_addr = snap.next_data_addr;
         self.clear_transient_caches();
     }
 
@@ -964,6 +968,7 @@ impl TrampolineTable {
                 | "__progname"
                 | "program_invocation_name"
                 | "program_invocation_short_name"
+                | "_ctype_"
         )
     }
 
@@ -987,6 +992,7 @@ impl TrampolineTable {
                 "HLE 数据区容量不足: need {end:#x} > limit {limit:#x}"
             )));
         }
+        let prev_mapped_end = self.data_mapped_end;
         if end > self.data_mapped_end {
             let map_start = self.data_mapped_end;
             let min_chunk = if map_start == HLE_DATA_BASE {
@@ -1006,6 +1012,14 @@ impl TrampolineTable {
             )?;
             self.data_mapped_end = map_end;
         }
+        // 若复用了已映射页（如 EmuSnapshot 回滚后重用尾部区域），显式清零新切分字节以确保零初始化语义
+        if addr < prev_mapped_end {
+            let zero_len = (end.min(prev_mapped_end) - addr) as usize;
+            if zero_len > 0 {
+                let zeros = vec![0u8; zero_len];
+                uc.mem_write(addr, &zeros)?;
+            }
+        }
         self.next_data_addr = end;
         Ok(addr)
     }
@@ -1024,111 +1038,160 @@ impl TrampolineTable {
         Ok(addr)
     }
 
-    /// 预初始化常用 libc / Bionic 全局数据符号（`environ` / `__sF` / `stdin`/`stdout`/`stderr` / `__stack_chk_guard` / `getopt` / `tzname` / `__progname`）
+    /// 预初始化常用 libc / Bionic 全局数据符号（`environ` / `__sF` / `stdin`/`stdout`/`stderr` / `__stack_chk_guard` / `getopt` / `tzname` / `__progname` / `_ctype_`）
+    /// 按符号及别名逐项幂等补齐：复用同组任一已有符号地址，绝不覆盖既有槽位，兼容旧版 `.rtape` 增量补初始化。
     fn init_builtin_data_symbols<B: CpuBackend + ?Sized>(
         &mut self,
         uc: &mut B,
         mem: &mut MemoryManager,
     ) -> EmuResult<()> {
-        if self.data_symbols.contains_key("environ") {
-            return Ok(());
-        }
-        // 1. environ (`char **environ`)：GOT 存 `&environ`，解引用一次得到合法 Android `char*[]`（NULL 结尾）
-        const DEFAULT_ANDROID_ENV: &[&str] = &[
-            "ANDROID_ROOT=/system",
-            "ANDROID_DATA=/data",
-            "ANDROID_ART_ROOT=/apex/com.android.art",
-            "ANDROID_I18N_ROOT=/apex/com.android.i18n",
-            "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
-            "ANDROID_STORAGE=/storage",
-            "EXTERNAL_STORAGE=/sdcard",
-            "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin",
-        ];
-        let mut env_ptrs = Vec::with_capacity(DEFAULT_ANDROID_ENV.len() + 1);
-        for &entry in DEFAULT_ANDROID_ENV {
-            env_ptrs.push(self.alloc_hle_cstr(uc, mem, entry)?);
-        }
-        env_ptrs.push(0u64);
-        let env_array_addr = self.alloc_hle_data(uc, mem, (env_ptrs.len() as u64) * 8, 16)?;
-        for (i, ptr) in env_ptrs.iter().enumerate() {
-            mem.write_u64(uc, env_array_addr + (i as u64) * 8, *ptr)?;
-        }
-        let environ_var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
-        mem.write_u64(uc, environ_var_addr, env_array_addr)?;
-        for alias in ["environ", "__environ", "_environ"] {
+        // 1. environ / __environ / _environ (`char **environ`)：复用同组任一已有别名，缺失别名增量补齐
+        const ENV_ALIASES: [&str; 3] = ["environ", "__environ", "_environ"];
+        let environ_entry = if let Some(existing) = ENV_ALIASES
+            .iter()
+            .find_map(|&alias| self.data_symbols.get(alias).copied())
+        {
+            existing
+        } else {
+            const DEFAULT_ANDROID_ENV: &[&str] = &[
+                "ANDROID_ROOT=/system",
+                "ANDROID_DATA=/data",
+                "ANDROID_ART_ROOT=/apex/com.android.art",
+                "ANDROID_I18N_ROOT=/apex/com.android.i18n",
+                "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
+                "ANDROID_STORAGE=/storage",
+                "EXTERNAL_STORAGE=/sdcard",
+                "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin",
+            ];
+            let mut env_ptrs = Vec::with_capacity(DEFAULT_ANDROID_ENV.len() + 1);
+            for &entry in DEFAULT_ANDROID_ENV {
+                env_ptrs.push(self.alloc_hle_cstr(uc, mem, entry)?);
+            }
+            env_ptrs.push(0u64);
+            let env_array_addr = self.alloc_hle_data(uc, mem, (env_ptrs.len() as u64) * 8, 16)?;
+            for (i, ptr) in env_ptrs.iter().enumerate() {
+                mem.write_u64(uc, env_array_addr + (i as u64) * 8, *ptr)?;
+            }
+            let environ_var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+            mem.write_u64(uc, environ_var_addr, env_array_addr)?;
+            (environ_var_addr, 8)
+        };
+        for alias in ENV_ALIASES {
             self.data_symbols
-                .insert(alias.to_string(), (environ_var_addr, 8));
+                .entry(alias.to_string())
+                .or_insert(environ_entry);
         }
 
-        // 2. __sF (`FILE __sF[3]`) 与 `stdin` / `stdout` / `stderr` (`FILE *`)
+        // 2. __sF (`FILE __sF[3]`) 与 `stdin` / `stdout` / `stderr` (`FILE *`)：基表与各标准流指针各自独立幂等补齐
         const BIONIC_FILE_SIZE: u64 = 152;
-        let sf_base = self.alloc_hle_data(uc, mem, BIONIC_FILE_SIZE * 3, 16)?;
-        for fd in 0..3i32 {
-            let fp = sf_base + (fd as u64) * BIONIC_FILE_SIZE;
-            write_bionic_file_struct(uc, fp, fd);
-            self.stdio_streams.entry(fp).or_insert(StdioStream {
-                fd,
-                eof: false,
-                err: false,
-                ungetc_buf: None,
-                is_popen: false,
-                exit_status: 0,
-            });
-        }
-        self.data_symbols
-            .insert("__sF".to_string(), (sf_base, BIONIC_FILE_SIZE * 3));
+        let sf_base = if let Some(&(existing_sf, _)) = self.data_symbols.get("__sF") {
+            existing_sf
+        } else {
+            let sf_base = self.alloc_hle_data(uc, mem, BIONIC_FILE_SIZE * 3, 16)?;
+            for fd in 0..3i32 {
+                let fp = sf_base + (fd as u64) * BIONIC_FILE_SIZE;
+                write_bionic_file_struct(uc, fp, fd);
+                self.stdio_streams.entry(fp).or_insert(StdioStream {
+                    fd,
+                    eof: false,
+                    err: false,
+                    ungetc_buf: None,
+                    is_popen: false,
+                    exit_status: 0,
+                });
+            }
+            self.data_symbols
+                .insert("__sF".to_string(), (sf_base, BIONIC_FILE_SIZE * 3));
+            sf_base
+        };
         for (i, name) in ["stdin", "stdout", "stderr"].iter().enumerate() {
-            let var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
-            mem.write_u64(uc, var_addr, sf_base + (i as u64) * BIONIC_FILE_SIZE)?;
-            self.data_symbols.insert((*name).to_string(), (var_addr, 8));
+            if !self.data_symbols.contains_key(*name) {
+                let var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+                mem.write_u64(uc, var_addr, sf_base + (i as u64) * BIONIC_FILE_SIZE)?;
+                self.data_symbols.insert((*name).to_string(), (var_addr, 8));
+            }
         }
 
         // 3. __stack_chk_guard（与 TLS_SLOT_STACK_GUARD 保持一致）
-        let guard_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
-        mem.write_u64(uc, guard_addr, crate::cpu::DEFAULT_STACK_GUARD)?;
-        self.data_symbols
-            .insert("__stack_chk_guard".to_string(), (guard_addr, 8));
+        if !self.data_symbols.contains_key("__stack_chk_guard") {
+            let guard_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+            mem.write_u64(uc, guard_addr, crate::cpu::DEFAULT_STACK_GUARD)?;
+            self.data_symbols
+                .insert("__stack_chk_guard".to_string(), (guard_addr, 8));
+        }
 
         // 4. getopt / 时区 / __progname 等高频 libc 数据符号
         for name in ["optind", "opterr"] {
-            let addr = self.alloc_hle_data(uc, mem, 8, 8)?;
-            mem.write_u32(uc, addr, 1)?;
-            self.data_symbols.insert(name.to_string(), (addr, 8));
+            if !self.data_symbols.contains_key(name) {
+                let addr = self.alloc_hle_data(uc, mem, 8, 8)?;
+                mem.write_u32(uc, addr, 1)?;
+                self.data_symbols.insert(name.to_string(), (addr, 8));
+            }
         }
         for name in ["optopt", "optarg", "optreset", "timezone", "daylight"] {
-            let addr = self.alloc_hle_data(uc, mem, 8, 8)?;
-            self.data_symbols.insert(name.to_string(), (addr, 8));
+            if !self.data_symbols.contains_key(name) {
+                let addr = self.alloc_hle_data(uc, mem, 8, 8)?;
+                self.data_symbols.insert(name.to_string(), (addr, 8));
+            }
         }
-        let utc_str = self.alloc_hle_cstr(uc, mem, "UTC")?;
-        let tzname_addr = self.alloc_hle_data(uc, mem, 16, 16)?;
-        mem.write_u64(uc, tzname_addr, utc_str)?;
-        mem.write_u64(uc, tzname_addr + 8, utc_str)?;
-        self.data_symbols
-            .insert("tzname".to_string(), (tzname_addr, 16));
+        if !self.data_symbols.contains_key("tzname") {
+            let utc_str = self.alloc_hle_cstr(uc, mem, "UTC")?;
+            let tzname_addr = self.alloc_hle_data(uc, mem, 16, 16)?;
+            mem.write_u64(uc, tzname_addr, utc_str)?;
+            mem.write_u64(uc, tzname_addr + 8, utc_str)?;
+            self.data_symbols
+                .insert("tzname".to_string(), (tzname_addr, 16));
+        }
 
-        let prog_str = self.alloc_hle_cstr(uc, mem, "app_process64")?;
-        let prog_var = self.alloc_hle_data(uc, mem, 8, 16)?;
-        mem.write_u64(uc, prog_var, prog_str)?;
-        for alias in [
+        const PROGNAME_ALIASES: [&str; 3] = [
             "__progname",
             "program_invocation_name",
             "program_invocation_short_name",
-        ] {
-            self.data_symbols.insert(alias.to_string(), (prog_var, 8));
+        ];
+        let prog_entry = if let Some(existing) = PROGNAME_ALIASES
+            .iter()
+            .find_map(|&alias| self.data_symbols.get(alias).copied())
+        {
+            existing
+        } else {
+            let prog_str = self.alloc_hle_cstr(uc, mem, "app_process64")?;
+            let prog_var = self.alloc_hle_data(uc, mem, 8, 16)?;
+            mem.write_u64(uc, prog_var, prog_str)?;
+            (prog_var, 8)
+        };
+        for alias in PROGNAME_ALIASES {
+            self.data_symbols
+                .entry(alias.to_string())
+                .or_insert(prog_entry);
+        }
+
+        // 5. Android Bionic `_ctype_` (`extern const char* _ctype_`)：
+        // GOT 存 `&_ctype_`（8B 全局指针），解引用一次得到 257B 分类表基址（下标 0 对应 EOF=-1，下标 1+c 对应 ASCII c）
+        if !self.data_symbols.contains_key("_ctype_") {
+            let ctype_table = build_bionic_ctype_table();
+            let ctype_table_addr = self.alloc_hle_data(uc, mem, ctype_table.len() as u64, 16)?;
+            uc.mem_write(ctype_table_addr, &ctype_table)?;
+            let ctype_var_addr = self.alloc_hle_data(uc, mem, 8, 16)?;
+            mem.write_u64(uc, ctype_var_addr, ctype_table_addr)?;
+            self.data_symbols
+                .insert("_ctype_".to_string(), (ctype_var_addr, 8));
         }
         Ok(())
     }
 
-    /// 解析内置 libc 数据符号（必要时自动初始化或按旧 `.rtape` 延迟重建 HLE 数据区）
+    /// 解析内置 libc 数据符号（仅处理内置数据符号；必要时自动初始化或按旧 `.rtape` 延迟补齐缺失项）
     pub fn resolve_builtin_data_symbol<B: CpuBackend + ?Sized>(
         &mut self,
         uc: &mut B,
         mem: &mut MemoryManager,
         name: &str,
     ) -> EmuResult<Option<u64>> {
+        if !Self::is_builtin_data_symbol(name) {
+            return Ok(None);
+        }
         if !self.initialized {
             self.init(uc, mem)?;
-        } else if self.data_mapped_end == HLE_DATA_BASE {
+        } else if self.data_mapped_end == HLE_DATA_BASE || !self.data_symbols.contains_key(name) {
             self.init_builtin_data_symbols(uc, mem)?;
         }
         Ok(self.data_symbols.get(name).map(|&(addr, _)| addr))
@@ -1409,6 +1472,8 @@ pub(crate) struct TrampolineSnapshot {
     prop_infos: HashMap<u64, PropInfoEntry>,
     last_dlerror: Option<String>,
     lcg48_state: u64,
+    data_symbols: HashMap<String, (u64, u64)>,
+    next_data_addr: u64,
 }
 
 /// HLE 数据符号区可序列化状态（供 `.rtape` 尾部扩展块 `"HLED"` 持久化，向后兼容旧磁带）
@@ -1449,6 +1514,39 @@ fn write_bionic_file_struct<B: CpuBackend + ?Sized>(uc: &mut B, fp: u64, fd: i32
     buf[0..4].copy_from_slice(&fd.to_le_bytes());
     buf[0x12..0x14].copy_from_slice(&(fd as i16).to_le_bytes());
     let _ = uc.mem_write(fp, &buf);
+}
+
+/// 构造标准 Android Bionic `_ctype_` 257 字节 ASCII 分类表（下标 `0` 对应 `EOF=-1`，下标 `1 + c` 对应字符 `c`）。
+///
+/// 位掩码严格对齐 AOSP Bionic `<ctype.h>` / `/apex/com.android.runtime/lib64/bionic/libc.so`：
+/// `_CTYPE_U=0x01`, `_CTYPE_L=0x02`, `_CTYPE_D=0x04`, `_CTYPE_S=0x08`,
+/// `_CTYPE_P=0x10`, `_CTYPE_C=0x20`, `_CTYPE_X=0x40`, `_CTYPE_B=0x80`。
+fn build_bionic_ctype_table() -> [u8; 257] {
+    const U: u8 = 0x01;
+    const L: u8 = 0x02;
+    const D: u8 = 0x04;
+    const S: u8 = 0x08;
+    const P: u8 = 0x10;
+    const C: u8 = 0x20;
+    const X: u8 = 0x40;
+    const B: u8 = 0x80;
+
+    let mut table = [0u8; 257];
+    // table[0] = 0 (EOF = -1)
+    for ch in 0u8..=127u8 {
+        table[1 + ch as usize] = match ch {
+            0x00..=0x08 | 0x0e..=0x1f | 0x7f => C,
+            0x09..=0x0d => C | S,
+            0x20 => B | S,
+            b'0'..=b'9' => D,
+            b'A'..=b'F' => U | X,
+            b'G'..=b'Z' => U,
+            b'a'..=b'f' => L | X,
+            b'g'..=b'z' => L,
+            _ => P,
+        };
+    }
+    table
 }
 
 /// 解析 C 风格十进制有符号整数前缀（兼容 `atoi` / `atol` / `atoll`）
@@ -4622,7 +4720,7 @@ where
                     || x0 == DL_HANDLE_SYS
                     || x0 == (-1i64) as u64
                 {
-                    // 2. 先查内置/已分配 HLE 数据符号（如 environ / stdin / __sF / __stack_chk_guard；兼容旧版 .rtape 延迟重建）
+                    // 2. 先查内置/已分配 HLE 数据符号（如 environ / stdin / __sF / __stack_chk_guard / _ctype_；兼容旧版 .rtape 增量补初始化）
                     let data_sym_addr = lookup_or_init_data_symbol(uc, get_state, &sym);
                     if let Some(addr) = data_sym_addr {
                         addr
@@ -6181,4 +6279,188 @@ fn parse_gzip_header_len(buf: &[u8]) -> usize {
         pos += 2;
     }
     pos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicorn_engine::unicorn_const::{Arch, Mode};
+    use unicorn_engine::Unicorn;
+
+    #[test]
+    fn test_legacy_rtape_backfills_missing_ctype_without_clobbering_environ() {
+        let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, ())
+            .expect("create unicorn");
+        let mut mem = MemoryManager::new(0x5000_0000, 0x0100_0000);
+        let mut table = TrampolineTable::new();
+        table.init(&mut uc, &mut mem).expect("init trampoline");
+
+        let orig_environ = table.get_data_symbol("environ").expect("environ present");
+        let mut legacy_state = table.export_tape_state();
+        let hle_data = legacy_state
+            .hle_data
+            .as_mut()
+            .expect("hle_data must be exported");
+        hle_data.data_symbols.retain(|(name, _, _)| name != "_ctype_");
+        assert!(
+            hle_data.data_mapped_end > HLE_DATA_BASE,
+            "旧版 HLED 已有已映射数据区"
+        );
+
+        table
+            .restore_tape_state_and_rewrite(&mut uc, &mem, legacy_state)
+            .expect("restore legacy HLED");
+        assert_eq!(table.get_data_symbol("_ctype_"), None);
+        assert_eq!(table.get_data_symbol("environ"), Some(orig_environ));
+
+        // 触发增量补初始化：应仅补齐缺失的 `_ctype_`，不改写既有 `environ` 地址
+        let ctype_var_addr = table
+            .resolve_builtin_data_symbol(&mut uc, &mut mem, "_ctype_")
+            .expect("resolve _ctype_")
+            .expect("_ctype_ must be backfilled");
+        assert_eq!(table.get_data_symbol("environ"), Some(orig_environ));
+        assert!((HLE_DATA_BASE..HLE_DATA_BASE + HLE_DATA_SIZE).contains(&ctype_var_addr));
+
+        let table_ptr = mem
+            .read_u64(&uc, ctype_var_addr)
+            .expect("read *_ctype_ pointer");
+        let mut buf = [0u8; 257];
+        uc.mem_read(table_ptr, &mut buf)
+            .expect("read 257B _ctype_ table");
+        assert_eq!(buf[0], 0x00);
+        assert_eq!(buf[1 + b'A' as usize], 0x41);
+        assert_eq!(buf[1 + b'0' as usize], 0x04);
+        assert_eq!(buf[1 + b' ' as usize], 0x88);
+    }
+
+    #[test]
+    fn test_builtin_alias_groups_page_growth_and_snapshot_rollback() {
+        let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, ())
+            .expect("create unicorn");
+        let mut mem = MemoryManager::new(0x5000_0000, 0x0100_0000);
+        let mut table = TrampolineTable::new();
+        table.init(&mut uc, &mut mem).expect("init trampoline");
+
+        let orig_environ = table.get_data_symbol("environ").unwrap();
+        let orig_sf = table.get_data_symbol("__sF").unwrap();
+        let orig_stdin = table.get_data_symbol("stdin").unwrap();
+        let orig_progname = table.get_data_symbol("__progname").unwrap();
+
+        // 1. 双向别名部分缺失 + 贴近 data_mapped_end 触发跨页扩容（alloc_hle_data -> mem.map_labeled）
+        let mut state = table.export_tape_state();
+        let hd = state.hle_data.as_mut().unwrap();
+        let old_mapped_end = hd.data_mapped_end;
+        // 保留主 key 但删除别名/子 key，同时保留别名删除主 key（测试双向复用不覆盖）
+        hd.data_symbols.retain(|(name, _, _)| {
+            !matches!(
+                name.as_str(),
+                "__environ" | "stderr" | "__progname" | "_ctype_"
+            )
+        });
+        hd.next_data_addr = old_mapped_end - 16;
+
+        table
+            .restore_tape_state_and_rewrite(&mut uc, &mem, state)
+            .expect("restore partial HLED");
+
+        // 捕获回滚前快照（此时缺 _ctype_ 与部分别名）
+        let snap = table.capture_snapshot();
+
+        // 1a. 主 key 存在、别名缺失 -> 复用原地址不重新分配
+        assert_eq!(
+            table
+                .resolve_builtin_data_symbol(&mut uc, &mut mem, "__environ")
+                .unwrap(),
+            Some(orig_environ)
+        );
+        // 1b. 别名存在、主 key 缺失 -> 复用已有别名地址且绝不覆盖
+        assert_eq!(
+            table
+                .resolve_builtin_data_symbol(&mut uc, &mut mem, "__progname")
+                .unwrap(),
+            Some(orig_progname)
+        );
+        // 1c. __sF 存在、stderr 缺失 -> 仅补齐 stderr（指向 __sF + 2 * 152），不改写 stdin
+        let stderr_addr = table
+            .resolve_builtin_data_symbol(&mut uc, &mut mem, "stderr")
+            .unwrap()
+            .expect("stderr backfilled");
+        assert_eq!(table.get_data_symbol("stdin"), Some(orig_stdin));
+        assert_eq!(mem.read_u64(&uc, stderr_addr).unwrap(), orig_sf + 2 * 152);
+        // 1d. _ctype_ 257B 跨越 old_mapped_end 触发自动页扩容
+        let ctype_addr = table
+            .resolve_builtin_data_symbol(&mut uc, &mut mem, "_ctype_")
+            .unwrap()
+            .expect("_ctype_ backfilled across page boundary");
+        assert!(
+            table.data_mapped_end > old_mapped_end,
+            "跨页补齐 _ctype_ 应自动扩展 data_mapped_end"
+        );
+        let ctype_tbl_before = mem.read_u64(&uc, ctype_addr).unwrap();
+        assert_ne!(ctype_tbl_before, 0);
+
+        // 2. 非内置符号查询应返回 Ok(None)（不泄露未实现 STT_OBJECT 槽位）
+        let _ = table
+            .alloc_unimplemented_data_symbol(&mut uc, &mut mem, "custom_unimpl_sym", 16)
+            .unwrap();
+        assert_eq!(
+            table
+                .resolve_builtin_data_symbol(&mut uc, &mut mem, "custom_unimpl_sym")
+                .unwrap(),
+            None
+        );
+
+        // 3. 模拟 EmuSnapshot 回滚（先清零新页再恢复 TrampolineSnapshot）-> 再次解析 _ctype_ 必须重新初始化有效指针与表
+        uc.mem_write(ctype_addr, &0u64.to_le_bytes()).unwrap();
+        table.restore_snapshot(&snap);
+        assert_eq!(table.get_data_symbol("_ctype_"), None);
+        let ctype_addr_after = table
+            .resolve_builtin_data_symbol(&mut uc, &mut mem, "_ctype_")
+            .unwrap()
+            .expect("_ctype_ re-backfilled after snapshot rollback");
+        let ctype_tbl_after = mem.read_u64(&uc, ctype_addr_after).unwrap();
+        assert_ne!(ctype_tbl_after, 0, "回滚后重新补齐的 *_ctype_ 不得为 NULL");
+        let mut ch_a = [0u8; 1];
+        uc.mem_read(ctype_tbl_after + 1 + b'F' as u64, &mut ch_a)
+            .unwrap();
+        assert_eq!(ch_a[0], 0x41);
+
+        // 4. 验证 dlsym 路径 lookup_or_init_data_symbol 的 mem::take/replace 同步回写
+        let mut uc_state = Unicorn::new_with_data(
+            Arch::ARM64,
+            Mode::LITTLE_ENDIAN,
+            (
+                TrampolineTable::new(),
+                MemoryManager::new(0x5000_0000, 0x0100_0000),
+                crate::os::vfs::VirtualFs::new("com.test.dlsym"),
+            ),
+        )
+        .expect("create unicorn with state");
+        {
+            let mut tbl = TrampolineTable::new();
+            let mut m = MemoryManager::new(0x5000_0000, 0x0100_0000);
+            tbl.init(&mut uc_state, &mut m).unwrap();
+            let mut st = tbl.export_tape_state();
+            st.hle_data
+                .as_mut()
+                .unwrap()
+                .data_symbols
+                .retain(|(n, _, _)| n != "_ctype_");
+            tbl.restore_tape_state_and_rewrite(&mut uc_state, &m, st)
+                .unwrap();
+            let d = uc_state.get_data_mut();
+            d.0 = tbl;
+            d.1 = m;
+        }
+        let looked_up = lookup_or_init_data_symbol(
+            &mut uc_state,
+            &mut |d: &mut (TrampolineTable, MemoryManager, crate::os::vfs::VirtualFs)| {
+                (&mut d.0, &mut d.1, &mut d.2)
+            },
+            "_ctype_",
+        )
+        .expect("lookup_or_init_data_symbol must backfill _ctype_");
+        assert!((HLE_DATA_BASE..HLE_DATA_BASE + HLE_DATA_SIZE).contains(&looked_up));
+        assert_eq!(uc_state.get_data().0.get_data_symbol("_ctype_"), Some(looked_up));
+    }
 }

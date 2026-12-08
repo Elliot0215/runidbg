@@ -2019,7 +2019,7 @@ fn bad64_gpr_index(r: bad64::Reg) -> Option<u8> {
     }
 }
 
-/// 借助 `bad64` 精确判断冷路径指令是否改写了通用寄存器 `reg`（正确处理 CBZ/TBZ/LDP/MRS/前后端写回）
+/// 借助 `bad64` 精确判断冷路径指令是否改写了通用寄存器 `reg`（正确处理 CBZ/TBZ/PAC 分支/LDP/独占存储/CAS/LSE 原子指令/前后端写回）
 fn insn_writes_gpr(op: u32, pc: u64, reg: u8) -> bool {
     if reg >= 31 {
         return false;
@@ -2027,18 +2027,45 @@ fn insn_writes_gpr(op: u32, pc: u64, reg: u8) -> bool {
     let Ok(insn) = bad64::decode(op, pc) else {
         return true;
     };
-    let mnem = insn.op().to_string();
+    let mnem = insn.op().mnem();
     let ops = insn.operands();
     if ops.is_empty() {
         return false;
     }
-    // 比较/存储/分支类指令仅读寄存器（但前/后索引存储会写回基址 Rn！）
-    let is_store = mnem.starts_with("st") || mnem == "casa" || mnem == "cas";
+    // 独占存储 (`stxr`/`stlxr`/`stxp`/`stlxp`) 会将状态码写入 ops[0]；其余 `st*` 仅可能通过前/后索引写回基址
+    let is_store_exclusive = mnem.starts_with("stxr")
+        || mnem.starts_with("stlxr")
+        || mnem.starts_with("stxp")
+        || mnem.starts_with("stlxp");
+    let is_plain_store = mnem.starts_with("st") && !is_store_exclusive;
     let is_no_dest = matches!(
-        mnem.as_str(),
-        "cmp" | "cmn" | "tst" | "ccmp" | "ccmn" | "cbz" | "cbnz" | "tbz" | "tbnz" | "prfm"
-    ) || mnem.starts_with("b.")
-        || matches!(mnem.as_str(), "b" | "br" | "blr" | "ret" | "bl");
+        mnem,
+        "cmp"
+            | "cmn"
+            | "tst"
+            | "ccmp"
+            | "ccmn"
+            | "cbz"
+            | "cbnz"
+            | "tbz"
+            | "tbnz"
+            | "prfm"
+            | "b"
+            | "br"
+            | "blr"
+            | "ret"
+            | "bl"
+            | "braa"
+            | "brab"
+            | "braaz"
+            | "brabz"
+            | "blraa"
+            | "blrab"
+            | "blraaz"
+            | "blrabz"
+            | "retaa"
+            | "retab"
+    ) || mnem.starts_with("b.");
 
     // 检查前/后索引访存写回基址寄存器
     for o in ops {
@@ -2055,14 +2082,32 @@ fn insn_writes_gpr(op: u32, pc: u64, reg: u8) -> bool {
             _ => {}
         }
     }
-    if is_store || is_no_dest {
+    if is_plain_store || is_no_dest {
         return false;
     }
-    // LDP / LDNP / LDXP 等双目标加载同时写 ops[0] 与 ops[1]
+    // LSE 原子读改写指令 (`swp*` / `ldadd*` / `ldclr*` / `ldeor*` / `ldset*` / `ldsmax*` / `ldsmin*` / `ldumax*` / `ldumin*`)
+    // 格式为 `op Xs, Xt, [Xn]`，将旧值写入 ops[1] (`Xt`)
+    let is_lse_rmw = mnem.starts_with("swp")
+        || mnem.starts_with("ldadd")
+        || mnem.starts_with("ldclr")
+        || mnem.starts_with("ldeor")
+        || mnem.starts_with("ldset")
+        || mnem.starts_with("ldsmax")
+        || mnem.starts_with("ldsmin")
+        || mnem.starts_with("ldumax")
+        || mnem.starts_with("ldumin");
+    if is_lse_rmw {
+        if let Some(bad64::Operand::Reg { reg: r, .. }) = ops.get(1) {
+            return bad64_gpr_index(*r) == Some(reg);
+        }
+        return false;
+    }
+    // LDP / LDNP / LDXP / LDAXP / CASP* 等双目标指令同时写 ops[0] 与 ops[1]；CAS* 写 ops[0]
     let dest_count = if mnem.starts_with("ldp")
         || mnem.starts_with("ldnp")
         || mnem.starts_with("ldxp")
         || mnem.starts_with("ldaxp")
+        || mnem.starts_with("casp")
     {
         2.min(ops.len())
     } else {
@@ -2216,7 +2261,53 @@ fn detect_jni_vtable_call(
     if off == 0x30
         && cur_x2.is_some_and(|v| matches!(v, 0x10001 | 0x10002 | 0x10004 | 0x10006))
     {
-        return Some(("JavaVM", "GetEnv"));
+        // 避免前一次 GetEnv 遗留的陈旧 X2=0x10006 误判后续仅传 (X0, X1) 的 JNIEnv::FindClass：
+        // 在最多 256 条指令内回溯（冷路径，仅 off==0x30 且 X2 为 JNI 版本常量时触发）：
+        // 1. 先检查调用/返回边界：遇到 RET 或逃逸调用（next_pc == pc+4）说明 X2 为前序调用残留 -> false；
+        //    遇到进入当前函数的调用（BL/BLR 且 next_pc != pc+4，如 wrapper 透传 X2）则继续向上透传；
+        // 2. 再检查是否改写 X2 -> true；
+        // 3. 若一路回溯到 Trace 起点（k == 0）仍未见返回边界，允许入口入参 X2 生效 -> true；否则达 256 上限判陈旧 -> false。
+        const X2_LOOKBACK: usize = 256;
+        let scan_lo = blr_idx.saturating_sub(X2_LOOKBACK);
+        let mut x2_fresh = scan_lo == 0;
+        let mut next_seq = blr_rec.seq_low32;
+        for k in (scan_lo..blr_idx).rev() {
+            let Some(r) = reader.get(k) else { break };
+            let r_seq = r.seq_low32;
+            if r_seq.wrapping_add(1) != next_seq {
+                // 遇到 Trace 丢帧或 pause/resume 造成的 seq 断层：停止回溯，不跨断层采信陈旧 X2
+                x2_fresh = false;
+                break;
+            }
+            next_seq = r_seq;
+            let rop = r.opcode;
+            if is_arm64_ret(rop) {
+                x2_fresh = false;
+                break;
+            }
+            let is_call = (rop & 0xFC00_0000) == 0x9400_0000
+                || (rop & 0xFFFF_FC1F) == 0xD63F_0000
+                || (rop & 0xFFFF_F800) == 0xD73F_0800
+                || (rop & 0xFFFF_F81F) == 0xD63F_081F;
+            if is_call {
+                // 仅当该调用未进入被调函数（逃逸返回至 pc+4）时截断；若进入当前函数则继续向上追溯调用者对 X2 的赋值
+                let escaped_call = reader
+                    .get(k + 1)
+                    .is_none_or(|nr| nr.pc == r.pc.wrapping_add(4));
+                if escaped_call {
+                    x2_fresh = false;
+                    break;
+                }
+                continue;
+            }
+            if insn_writes_gpr(rop, r.pc, 2) {
+                x2_fresh = true;
+                break;
+            }
+        }
+        if x2_fresh {
+            return Some(("JavaVM", "GetEnv"));
+        }
     }
     jni_method_name_by_offset(off).map(|m| ("JNIEnv", m))
 }
@@ -2273,6 +2364,12 @@ impl FuncAcc {
             self.sample_ret = ret_x0;
         }
     }
+}
+
+/// 判断是否为 ARM64 返回指令（`RET` / `RETAA` / `RETAB`）
+#[inline]
+fn is_arm64_ret(op: u32) -> bool {
+    (op & 0xFFFF_FC1F) == 0xD65F_0000 || op == 0xD65F_0BFF || op == 0xD65F_0FFF
 }
 
 struct ActiveFrame {
@@ -2405,6 +2502,7 @@ pub fn identify_trace_functions(
 
     let mut scanned = 0usize;
     let mut just_popped_by_ret = false;
+    let mut skip_stub_ret_idx: Option<usize> = None;
     for idx in start_idx..=end_idx {
         let Some(rec) = reader.get(idx) else {
             break;
@@ -2412,6 +2510,42 @@ pub fn identify_trace_functions(
         scanned += 1;
         let pc = rec.pc;
         let op = rec.opcode;
+
+        // 跳过已被归类为外部 JNI 桩的单指令 RET 跳板（仅同步其执行后寄存器增量，不计入调用者指令数/跨度，也不误弹调用者栈帧）
+        if skip_stub_ret_idx == Some(idx) {
+            skip_stub_ret_idx = None;
+            let seq_low = rec.seq_low32;
+            let next_rec = (idx < end_idx).then(|| reader.get(idx + 1)).flatten();
+            let next_seq_contiguous = next_rec
+                .as_ref()
+                .is_some_and(|nr| nr.seq_low32 == seq_low.wrapping_add(1));
+            if let Some((rid, rval)) = next_rec
+                .as_ref()
+                .filter(|_| next_seq_contiguous)
+                .and_then(|nr| {
+                    (nr.primary_reg_id != 0xFF).then_some((nr.primary_reg_id, nr.primary_reg_val))
+                })
+            {
+                if (rid as usize) < 32 {
+                    cur_regs[rid as usize] = Some(rval);
+                }
+            }
+            if let Some(extras) = next_rec
+                .as_ref()
+                .filter(|nr| next_seq_contiguous && (nr._reserved[0] & 1) != 0)
+                .and_then(|nr| {
+                    let nseq = nr.seq_low32;
+                    reg_extra_by_seq.get(&nseq)
+                })
+            {
+                for &(rid, rval) in extras {
+                    if (rid as usize) < 32 {
+                        cur_regs[rid as usize] = Some(rval);
+                    }
+                }
+            }
+            continue;
+        }
 
         // 若多调用 Trace 的上一顶层函数刚通过 RET 结束（stack 为空），以当前 PC 开启新顶层帧
         if stack.is_empty() {
@@ -2615,7 +2749,73 @@ pub fn identify_trace_functions(
                 let rn = ((op >> 5) & 0x1F) as u8;
                 let next_pc = next_rec.as_ref().map(|r| r.pc);
                 let expected_ret = pc.wrapping_add(4);
-                if let Some(target) = next_pc.filter(|&np| np != expected_ret) {
+                // 桌面独立仿真中 BLR 会踏入未归属任何用户模块的 1-insn JNI 桩（`0x1801_xxxx: ret`），随后立即回到 expected_ret：
+                // 严格排除 HLE 跳板区与挂有 HLE 事件的记录，校验 seq 连续性，并在无 `.modules` 时仅限定 JNI 跳板区以防误吞用户 1-insn 虚函数
+                let is_ext_single_insn_stub = next_seq_contiguous
+                    && next_rec.as_ref().is_some_and(|nr| {
+                        let nr_pc = nr.pc;
+                        let nr_seq = nr.seq_low32;
+                        let in_hle_trampoline = (crate::loader::trampoline::TRAMPOLINE_BASE
+                            ..crate::loader::trampoline::TRAMPOLINE_BASE
+                                + crate::loader::trampoline::TRAMPOLINE_SIZE)
+                            .contains(&nr_pc);
+                        let in_jni_trampoline = (crate::jni::env::JNI_TRAMPOLINE_BASE
+                            ..crate::jni::env::JNI_TRAMPOLINE_BASE
+                                + crate::jni::env::JNI_TRAMPOLINE_SIZE)
+                            .contains(&nr_pc);
+                        if nr_pc == expected_ret
+                            || !is_arm64_ret(nr.opcode)
+                            || in_hle_trampoline
+                            || hle_by_seq.contains_key(&nr_seq)
+                        {
+                            return false;
+                        }
+                        let in_known_module_or_sym =
+                            resolver.modules().iter().any(|m| m.contains(nr_pc))
+                                || resolver.resolve_symbol(nr_pc).is_some();
+                        let is_external_pc = !in_known_module_or_sym
+                            && (in_jni_trampoline || !reader.modules().is_empty());
+                        if !is_external_pc {
+                            return false;
+                        }
+                        if idx + 2 <= end_idx {
+                            reader.get(idx + 2).is_some_and(|r2| {
+                                r2.pc == expected_ret
+                                    && r2.seq_low32 == nr_seq.wrapping_add(1)
+                            })
+                        } else {
+                            // 恰好截断在桌面端 JNI 桩单条标准 RET（0xD65F_03C0）上
+                            in_jni_trampoline && nr.opcode == 0xD65F_03C0
+                        }
+                    });
+                let jni_match = if next_pc.is_none_or(|np| np == expected_ret) {
+                    detect_jni_vtable_call(reader, idx, rn, cur_regs[0], cur_regs[2])
+                        .map(|m| (m, false))
+                } else if is_ext_single_insn_stub {
+                    detect_jni_vtable_call(reader, idx, rn, cur_regs[0], cur_regs[2])
+                        .map(|m| (m, true))
+                } else {
+                    None
+                };
+                if let Some(((iface, jni_name), skip_next_stub_ret)) = jni_match {
+                    let full_name = format!("{iface}::{jni_name}");
+                    let stat = ext_calls
+                        .entry((full_name.clone(), "jni"))
+                        .or_insert_with(|| ExternalCallStat {
+                            name: full_name,
+                            kind: "jni",
+                            call_count: 0,
+                            first_idx: idx,
+                            callers: Vec::new(),
+                        });
+                    stat.call_count += 1;
+                    if stat.callers.len() < 8 && !stat.callers.contains(&pc) {
+                        stat.callers.push(pc);
+                    }
+                    if skip_next_stub_ret {
+                        skip_stub_ret_idx = Some(idx + 1);
+                    }
+                } else if let Some(target) = next_pc.filter(|&np| np != expected_ret) {
                     let acc = funcs
                         .entry(target)
                         .or_insert_with(|| FuncAcc::new(target, "blr", idx + 1));
@@ -2636,30 +2836,10 @@ pub fn identify_trace_functions(
                         start_idx: idx + 1,
                         insns: 0,
                     });
-                } else if let Some((iface, jni_name)) =
-                    detect_jni_vtable_call(reader, idx, rn, cur_regs[0], cur_regs[2])
-                {
-                    let full_name = format!("{iface}::{jni_name}");
-                    let stat = ext_calls
-                        .entry((full_name.clone(), "jni"))
-                        .or_insert_with(|| ExternalCallStat {
-                            name: full_name,
-                            kind: "jni",
-                            call_count: 0,
-                            first_idx: idx,
-                            callers: Vec::new(),
-                        });
-                    stat.call_count += 1;
-                    if stat.callers.len() < 8 && !stat.callers.contains(&pc) {
-                        stat.callers.push(pc);
-                    }
                 }
             } else {
                 // 检测 RET / RETAA / RETAB
-                let is_ret = (op & 0xFFFF_FC1F) == 0xD65F_0000
-                    || op == 0xD65F_0BFF
-                    || op == 0xD65F_0FFF;
-                if is_ret {
+                if is_arm64_ret(op) {
                     let next_pc = next_rec.as_ref().map(|r| r.pc);
                     // RET 本身不改写 X0，因此 cur_regs[0] 即为准确的被调函数返回值（不受未追踪调用者后续改写污染）
                     let callee_ret_x0 = cur_regs[0];

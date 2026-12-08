@@ -267,6 +267,295 @@ fn test_p0_builtin_libc_data_symbols_and_stt_object_fallback() {
     let _ = fs::remove_file(&tape_path);
 }
 
+/// 构造一个带 `_ctype_` `R_AARCH64_GLOB_DAT` 重定位及 ARM64 查表函数 `lookup_ctype(int c)` 的最小 ELF64：
+/// `lookup_ctype(w0)` 执行与 Bionic/libc++ 完全一致的 `ldr x8, [got]; ldr x8, [x8]; add x8, x8, w0, sxtw; ldrb w0, [x8, #1]; ret`
+fn build_ctype_reloc_elf(sym_info: u8) -> Vec<u8> {
+    const TOTAL_SIZE: usize = 0x1000;
+    const CODE_OFF: u64 = 0x0200;
+    const DYN_OFF: u64 = 0x0300;
+    const DYNSYM_OFF: u64 = 0x0400;
+    const DYNSTR_OFF: u64 = 0x0500;
+    const HASH_OFF: u64 = 0x0580;
+    const RELA_OFF: u64 = 0x0600;
+    const GOT_BASE: u64 = 0x0700;
+
+    let mut img = vec![0u8; TOTAL_SIZE];
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2;
+    img[5] = 1;
+    img[6] = 1;
+    put_u16(&mut img, 16, 3); // ET_DYN
+    put_u16(&mut img, 18, 183); // EM_AARCH64
+    put_u32(&mut img, 20, 1);
+    put_u64(&mut img, 32, 64);
+    put_u16(&mut img, 52, 64);
+    put_u16(&mut img, 54, 56);
+    put_u16(&mut img, 56, 2);
+
+    // PT_LOAD RWX
+    let ph0 = 64usize;
+    put_u32(&mut img, ph0, 1);
+    put_u32(&mut img, ph0 + 4, 7);
+    put_u64(&mut img, ph0 + 8, 0);
+    put_u64(&mut img, ph0 + 16, 0);
+    put_u64(&mut img, ph0 + 24, 0);
+    put_u64(&mut img, ph0 + 32, TOTAL_SIZE as u64);
+    put_u64(&mut img, ph0 + 40, TOTAL_SIZE as u64);
+    put_u64(&mut img, ph0 + 48, 0x1000);
+
+    // PT_DYNAMIC
+    let ph1 = 64 + 56;
+    put_u32(&mut img, ph1, 2);
+    put_u32(&mut img, ph1 + 4, 6);
+    put_u64(&mut img, ph1 + 8, DYN_OFF);
+    put_u64(&mut img, ph1 + 16, DYN_OFF);
+    put_u64(&mut img, ph1 + 24, DYN_OFF);
+    put_u64(&mut img, ph1 + 32, 0x100);
+    put_u64(&mut img, ph1 + 40, 0x100);
+    put_u64(&mut img, ph1 + 48, 8);
+
+    // lookup_ctype(int w0):
+    //   +0x00: adr  x8, GOT_BASE (+0x500 from +0x200)
+    //   +0x04: ldr  x8, [x8]            ; x8 = &_ctype_
+    //   +0x08: ldr  x8, [x8]            ; x8 = _ctype_
+    //   +0x0c: add  x8, x8, w0, sxtw    ; x8 = _ctype_ + (int64_t)(int32_t)w0
+    //   +0x10: ldrb w0, [x8, #1]        ; w0 = (_ctype_ + 1)[c]
+    //   +0x14: ret
+    let adr_encode = |rd: u32, imm: i32| -> u32 {
+        let u = imm as u32;
+        let immlo = u & 0x3;
+        let immhi = (u >> 2) & 0x7FFFF;
+        0x1000_0000 | (immlo << 29) | (immhi << 5) | rd
+    };
+    let insns: [u32; 6] = [
+        adr_encode(8, (GOT_BASE - CODE_OFF) as i32),
+        0xF940_0108, // ldr x8, [x8]
+        0xF940_0108, // ldr x8, [x8]
+        0x8B20_C108, // add x8, x8, w0, sxtw
+        0x3940_0500, // ldrb w0, [x8, #1]
+        0xD65F_03C0, // ret
+    ];
+    for (i, &insn) in insns.iter().enumerate() {
+        put_u32(&mut img, CODE_OFF as usize + i * 4, insn);
+    }
+
+    let names = ["lookup_ctype", "_ctype_"];
+    let mut strtab = vec![0u8];
+    let mut name_offs = Vec::new();
+    for n in names {
+        name_offs.push(strtab.len() as u32);
+        strtab.extend_from_slice(n.as_bytes());
+        strtab.push(0);
+    }
+    img[DYNSTR_OFF as usize..DYNSTR_OFF as usize + strtab.len()].copy_from_slice(&strtab);
+
+    // .dynsym: [0]=UNDEF, [1]=lookup_ctype, [2]=_ctype_
+    let sym1 = DYNSYM_OFF as usize + 24;
+    put_u32(&mut img, sym1, name_offs[0]);
+    img[sym1 + 4] = 0x12; // STB_GLOBAL | STT_FUNC
+    put_u16(&mut img, sym1 + 6, 1);
+    put_u64(&mut img, sym1 + 8, CODE_OFF);
+
+    let sym2 = DYNSYM_OFF as usize + 48;
+    put_u32(&mut img, sym2, name_offs[1]);
+    img[sym2 + 4] = sym_info; // STT_OBJECT (0x11) or STT_NOTYPE (0x10)
+    put_u16(&mut img, sym2 + 6, 0);
+    put_u64(&mut img, sym2 + 8, 0);
+    put_u64(&mut img, sym2 + 16, 8);
+
+    // .rela.dyn: R_AARCH64_GLOB_DAT (1025) for _ctype_
+    put_u64(&mut img, RELA_OFF as usize, GOT_BASE);
+    put_u64(&mut img, RELA_OFF as usize + 8, (2u64 << 32) | 1025);
+    put_u64(&mut img, RELA_OFF as usize + 16, 0);
+
+    // DT_HASH (nbucket=1, nchain=3)
+    put_u32(&mut img, HASH_OFF as usize, 1);
+    put_u32(&mut img, HASH_OFF as usize + 4, 3);
+    put_u32(&mut img, HASH_OFF as usize + 8, 1);
+
+    let dyn_entries: [(u64, u64); 10] = [
+        (4, HASH_OFF),
+        (5, DYNSTR_OFF),
+        (6, DYNSYM_OFF),
+        (10, strtab.len() as u64),
+        (11, 24),
+        (7, RELA_OFF),
+        (8, 24),
+        (9, 24),
+        (0, 0),
+        (0, 0),
+    ];
+    for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
+        let off = DYN_OFF as usize + i * 16;
+        put_u64(&mut img, off, tag);
+        put_u64(&mut img, off + 8, val);
+    }
+    img
+}
+
+fn expected_bionic_ctype_mask(ch: i32) -> u8 {
+    if !(0..=127).contains(&ch) {
+        return 0x00;
+    }
+    match ch as u8 {
+        0x00..=0x08 | 0x0e..=0x1f | 0x7f => 0x20, // _CTYPE_C
+        0x09..=0x0d => 0x28,                      // _CTYPE_C | _CTYPE_S
+        0x20 => 0x88,                             // _CTYPE_B | _CTYPE_S
+        b'0'..=b'9' => 0x04,                      // _CTYPE_D
+        b'A'..=b'F' => 0x41,                      // _CTYPE_U | _CTYPE_X
+        b'G'..=b'Z' => 0x01,                      // _CTYPE_U
+        b'a'..=b'f' => 0x42,                      // _CTYPE_L | _CTYPE_X
+        b'g'..=b'z' => 0x02,                      // _CTYPE_L
+        _ => 0x10,                                // _CTYPE_P
+    }
+}
+
+#[test]
+fn test_bionic_ctype_builtin_data_symbol() {
+    use runidbg_arm64_emu_tracer::loader::trampoline::{HleBuiltin, TrampolineTable};
+
+    assert!(TrampolineTable::is_builtin_data_symbol("_ctype_"));
+
+    let mut emu = AndroidEmulator::builder()
+        .package_name("com.test.ctype")
+        .build()
+        .expect("build emulator");
+
+    // 1. 通过真实 ELF R_AARCH64_GLOB_DAT（同时覆盖 STT_OBJECT=0x11 与 STT_NOTYPE=0x10）加载并执行 ARM64 查表
+    let elf_obj = build_ctype_reloc_elf(0x11);
+    let mod_obj = emu
+        .load_library_bytes("libctype_obj.so", &elf_obj, false)
+        .expect("load STT_OBJECT _ctype_ ELF");
+    let got_obj = read_u64(&emu, mod_obj.base_addr + 0x0700);
+    assert!(
+        (HLE_DATA_BASE..HLE_DATA_BASE + HLE_DATA_SIZE).contains(&got_obj),
+        "_ctype_ 必须位于 RW HLE 数据区: {got_obj:#x}"
+    );
+
+    let elf_notype = build_ctype_reloc_elf(0x10);
+    let mod_notype = emu
+        .load_library_bytes("libctype_notype.so", &elf_notype, false)
+        .expect("load STT_NOTYPE _ctype_ ELF");
+    let got_notype = read_u64(&emu, mod_notype.base_addr + 0x0700);
+    assert_eq!(got_notype, got_obj, "STT_NOTYPE 与 STT_OBJECT 应解析到同一 &_ctype_ 槽位");
+
+    // 2. 通过 dlsym(NULL, "_ctype_") 与 dlsym(dlopen("libc.so"), "_ctype_") 验证返回同一地址
+    let dlsym_addr = emu
+        .register_hle_builtin("dlsym", HleBuiltin::Dlsym)
+        .expect("register dlsym");
+    let dlopen_addr = emu
+        .register_hle_builtin("dlopen", HleBuiltin::Dlopen)
+        .expect("register dlopen");
+    let sym_buf = 0x4102_0000u64;
+    map_mem(&mut emu, sym_buf, PAGE_SIZE, Prot::READ | Prot::WRITE);
+    write_bytes(&mut emu, sym_buf, b"_ctype_\0");
+    write_bytes(&mut emu, sym_buf + 0x40, b"libc.so\0");
+    let ctype_from_null = emu
+        .call_address(dlsym_addr, &[0, sym_buf])
+        .expect("dlsym(NULL, _ctype_)");
+    let libc_handle = emu
+        .call_address(dlopen_addr, &[sym_buf + 0x40, 2])
+        .expect("dlopen(libc.so)");
+    let ctype_from_libc = emu
+        .call_address(dlsym_addr, &[libc_handle, sym_buf])
+        .expect("dlsym(libc.so, _ctype_)");
+    assert_eq!(ctype_from_null, got_obj);
+    assert_eq!(ctype_from_libc, got_obj);
+
+    // 3. 全量校验 257 字节表（EOF=-1 及 0..=255），并用真实 ARM64 代码校验代表性字符与符号扩展 EOF=-1
+    let table_ptr = read_u64(&emu, got_obj);
+    assert!(
+        (HLE_DATA_BASE..HLE_DATA_BASE + HLE_DATA_SIZE).contains(&table_ptr),
+        "_ctype_ 指向的 257B 分类表必须位于 HLE 数据区: {table_ptr:#x}"
+    );
+    let table = read_bytes(&emu, table_ptr, 257);
+    for ch in -1i32..=255i32 {
+        assert_eq!(
+            table[(ch + 1) as usize],
+            expected_bionic_ctype_mask(ch),
+            "Bionic _ctype_ 表项 ch={ch} 不匹配"
+        );
+    }
+
+    // 显式独立校验关键 ASCII 类别（对照 AOSP Bionic <ctype.h> 常量，避免循环辅助函数同源盲点）
+    assert_eq!(table[0], 0x00); // EOF
+    assert_eq!(table[1 + b'\t' as usize], 0x20 | 0x08); // _CTYPE_C | _CTYPE_S (不含 _CTYPE_B)
+    assert_eq!(table[1 + b' ' as usize], 0x80 | 0x08); // _CTYPE_B | _CTYPE_S
+    assert_eq!(table[1 + b'0' as usize], 0x04); // _CTYPE_D (不含 _CTYPE_X)
+    assert_eq!(table[1 + b'A' as usize], 0x01 | 0x40); // _CTYPE_U | _CTYPE_X
+    assert_eq!(table[1 + b'a' as usize], 0x02 | 0x40); // _CTYPE_L | _CTYPE_X
+
+    let lookup_fn = *mod_obj.symbols.get("lookup_ctype").unwrap();
+    for ch in [
+        -1i32,
+        0x00,
+        0x08,
+        b'\t' as i32,
+        b'\n' as i32,
+        0x0d,
+        0x1f,
+        b' ' as i32,
+        b'!' as i32,
+        b'/' as i32,
+        b'0' as i32,
+        b'9' as i32,
+        b':' as i32,
+        b'@' as i32,
+        b'A' as i32,
+        b'F' as i32,
+        b'G' as i32,
+        b'Z' as i32,
+        b'[' as i32,
+        b'`' as i32,
+        b'a' as i32,
+        b'f' as i32,
+        b'g' as i32,
+        b'z' as i32,
+        b'{' as i32,
+        b'~' as i32,
+        0x7f,
+        0x80,
+        0xff,
+    ] {
+        let got_mask = emu
+            .call_address(lookup_fn, &[ch as u32 as u64])
+            .expect("call lookup_ctype");
+        assert_eq!(
+            got_mask,
+            expected_bionic_ctype_mask(ch) as u64,
+            "ARM64 lookup_ctype({ch}) 64 位返回值（含 ldrb 零扩展）不匹配"
+        );
+    }
+
+    // 4. 负例：若畸形 ELF 以 STT_FUNC 声明 `_ctype_`，不得落入 RW HLE_DATA_BASE
+    let elf_func = build_ctype_reloc_elf(0x12); // STB_GLOBAL | STT_FUNC
+    let mod_func = emu
+        .load_library_bytes("libctype_func_neg.so", &elf_func, false)
+        .expect("load STT_FUNC _ctype_ negative ELF");
+    let got_func = read_u64(&emu, mod_func.base_addr + 0x0700);
+    assert!(
+        !(HLE_DATA_BASE..HLE_DATA_BASE + HLE_DATA_SIZE).contains(&got_func),
+        "STT_FUNC 重定位不得落入 RW HLE 数据区: {got_func:#x}"
+    );
+
+    // 5. 校验 .rtape 存档/恢复完整持久化 `_ctype_` 槽位与 257B 分类表
+    let tape_path =
+        std::env::temp_dir().join(format!("runidbg_ctype_tape_{}.rtape", std::process::id()));
+    emu.save_tape(&tape_path, "with_ctype").unwrap();
+    let (mut restored, _) = AndroidEmulator::from_tape(
+        &tape_path,
+        runidbg_arm64_emu_tracer::backend::BackendKind::Unicorn,
+    )
+    .unwrap();
+    assert_eq!(
+        restored
+            .call_address(lookup_fn, &[b'F' as u64])
+            .expect("lookup_ctype after restore"),
+        0x41
+    );
+    let _ = fs::remove_file(&tape_path);
+}
+
 #[test]
 fn test_p1_faccessat_sysinfo_and_getppid_syscalls_and_hle() {
     let mut emu = AndroidEmulator::builder()

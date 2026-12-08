@@ -616,8 +616,12 @@ impl DynamicLinker {
             }
         }
 
-        if !is_func_sym && TrampolineTable::is_builtin_data_symbol(sym_name) {
+        if !is_func_sym
+            && reloc_type != R_AARCH64_JUMP_SLOT
+            && TrampolineTable::is_builtin_data_symbol(sym_name)
+        {
             if let Some(addr) = trampolines.resolve_builtin_data_symbol(uc, mem, sym_name)? {
+                let _ = trampolines.get_data_symbol_checked(sym_name, sym_size);
                 return Ok(addr);
             }
         }
