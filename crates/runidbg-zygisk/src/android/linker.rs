@@ -272,6 +272,7 @@ pub fn resolve_emulated_dependency_closure<'a>(
                                 .iter()
                                 .any(|f| dep_mod.matches_lib(f))
                             && !dep_mod.path.contains("runidbg_zygisk")
+                            && !dep_mod.path.contains("runidbg_agent")
                             && selected.insert(dep_idx)
                         {
                             queue.push_back(dep_idx);
@@ -437,6 +438,7 @@ pub mod runtime {
                 return 0;
             }
 
+            #[allow(clippy::unnecessary_cast)]
             let load_bias = info.dlpi_addr as u64;
             let phdrs = std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize);
 
@@ -860,6 +862,33 @@ pub mod runtime {
         }
     }
 
+    /// 跨模块原子占位指定目标 PC，防止 `runidbg_agent_hook_addr` 与 `scan_and_arm_hooks` 重复安装同一地址 Hook
+    pub(crate) fn try_claim_armed_pc(target_pc: u64) -> bool {
+        let armed_lock = ARMED_PCS.get_or_init(|| Mutex::new(HashSet::new()));
+        armed_lock
+            .lock()
+            .map(|mut g| g.insert(untag_tbi(target_pc)))
+            .unwrap_or(false)
+    }
+
+    /// 释放占位（安装失败或卸载回滚）
+    pub(crate) fn release_armed_pc(target_pc: u64) {
+        if let Some(armed_lock) = ARMED_PCS.get() {
+            if let Ok(mut g) = armed_lock.lock() {
+                g.remove(&untag_tbi(target_pc));
+            }
+        }
+    }
+
+    /// 清空所有占位记录（供 `HybridRuntime::reset_for_tests` 测试隔离）
+    pub(crate) fn clear_armed_pcs() {
+        if let Some(armed_lock) = ARMED_PCS.get() {
+            if let Ok(mut g) = armed_lock.lock() {
+                g.clear();
+            }
+        }
+    }
+
     /// 扫描当前已加载模块：更新 `MemoryRouter` 依赖白名单，并为匹配 `config.hooks` 的目标安装混合模拟 Hook
     pub fn scan_and_arm_hooks() -> usize {
         invalidate_host_region_cache();
@@ -996,11 +1025,22 @@ pub mod runtime {
         }
     }
 
+    static GOT_HOOK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
     unsafe fn install_got_slot_hook(
         slot_va: u64,
         repl_va: u64,
         orig_store: &AtomicU64,
     ) -> Result<u64, String> {
+        // 串行化 RELRO `mprotect(RW->RO)` 与原子交换，杜绝并发 `agent_init` 覆盖 `orig_store` 导致无限自递归或 SIGSEGV
+        let _guard = GOT_HOOK_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .map_err(|_| "GOT_HOOK_LOCK 锁中毒".to_string())?;
+        let already = orig_store.load(Ordering::Acquire);
+        if already != 0 {
+            return Ok(already);
+        }
         // 先读取原值并发布到 orig_store，确保并发线程在指针交换瞬间不会读到 0！
         let cur = ptr::read_volatile(slot_va as *const u64);
         if cur == 0 || cur == repl_va {
@@ -1009,8 +1049,10 @@ pub mod runtime {
         orig_store.store(cur, Ordering::Release);
         match patch_relro_pointer(slot_va, repl_va) {
             Ok(old) => {
-                orig_store.store(old, Ordering::Release);
-                Ok(old)
+                if old != 0 && old != repl_va {
+                    orig_store.store(old, Ordering::Release);
+                }
+                Ok(orig_store.load(Ordering::Acquire))
             }
             Err(e) => {
                 orig_store.store(0, Ordering::Release);
@@ -1056,7 +1098,7 @@ pub mod runtime {
             if r_type != R_AARCH64_JUMP_SLOT && r_type != R_AARCH64_GLOB_DAT {
                 continue;
             }
-            let sym_idx = (r_info >> 32) as u64;
+            let sym_idx = r_info >> 32;
             let sym_va = m.symtab_va.checked_add(sym_idx * (m.syment as u64))?;
             if !vma_range_readable(vmas, sym_va, 24) {
                 continue;
