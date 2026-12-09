@@ -3,6 +3,7 @@ pub mod apk;
 pub mod dex;
 pub mod elf;
 pub mod linker;
+pub(crate) mod stock_zlib;
 pub mod trampoline;
 
 #[cfg(feature = "apk")]

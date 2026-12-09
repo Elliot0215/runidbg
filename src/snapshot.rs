@@ -135,6 +135,7 @@ impl EmuSnapshot {
             trampolines.restore_snapshot(tramp_snap);
         } else {
             trampolines.clear_transient_caches();
+            trampolines.clear_zlib_streams();
         }
         if let Some(ref fd_snap) = self.vfs_fds {
             vfs.restore_fd_snapshot(fd_snap);

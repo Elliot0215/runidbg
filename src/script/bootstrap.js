@@ -255,7 +255,180 @@
     throw new TypeError(`无效的磁带检查点类型: ${typeof cp}（期望 number 或 string）`);
   }
 
-  function buildEmuHandle(emuId, opts = {}, tapeCheckpoint = null) {
+  function prevalidateU64ClockArg(val, name) {
+    if (typeof val === "bigint") {
+      if (val < 0n || val > 18446744073709551615n) {
+        throw new RangeError(name + " 超出 u64 范围");
+      }
+      return val;
+    }
+    if (typeof val === "number") {
+      if (!Number.isFinite(val) || val < 0 || !Number.isInteger(val)) {
+        throw new TypeError(name + " 必须为非负整数");
+      }
+      if (val > 9007199254740991) {
+        throw new RangeError(name + " 超过 JS Number 安全整数上限 (2^53 - 1)，请改用 BigInt 或字符串");
+      }
+      return BigInt(val);
+    }
+    if (typeof val === "string") {
+      const t = val.trim();
+      if (!/^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(t)) {
+        throw new TypeError(name + " 必须为无符号十进制或 0x 十六进制字符串: " + val);
+      }
+      const parsed = BigInt(t);
+      if (parsed < 0n || parsed > 18446744073709551615n) {
+        throw new RangeError(name + " 超出 u64 范围");
+      }
+      return parsed;
+    }
+    throw new TypeError(name + " 必须为非负整数、BigInt 或 0x 十六进制字符串");
+  }
+
+  function prevalidateI64ClockArg(val, name) {
+    if (typeof val === "bigint") {
+      if (val < -9223372036854775808n || val > 9223372036854775807n) {
+        throw new RangeError(name + " 超出 i64 范围");
+      }
+      return val;
+    }
+    if (typeof val === "number") {
+      if (!Number.isFinite(val) || !Number.isInteger(val)) {
+        throw new TypeError(name + " 必须为整数");
+      }
+      if (Math.abs(val) > 9007199254740991) {
+        throw new RangeError(name + " 超过 JS Number 安全整数上限 (±(2^53 - 1))，请改用 BigInt 或字符串");
+      }
+      return BigInt(val);
+    }
+    if (typeof val === "string") {
+      const t = val.trim();
+      if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)$/.test(t)) {
+        throw new TypeError(name + " 无效的有符号整数字符串: " + val);
+      }
+      let sign = 1n;
+      let body = t;
+      if (body.startsWith("-")) {
+        sign = -1n;
+        body = body.slice(1);
+      } else if (body.startsWith("+")) {
+        body = body.slice(1);
+      }
+      const parsed = sign * BigInt(body);
+      if (parsed < -9223372036854775808n || parsed > 9223372036854775807n) {
+        throw new RangeError(name + " 超出 i64 范围");
+      }
+      return parsed;
+    }
+    throw new TypeError(name + " 必须为整数、BigInt 或十进制/0x十六进制字符串");
+  }
+
+  function parseClockOpts(opts) {
+    const safe = opts && typeof opts === "object" ? opts : {};
+    const hasRealClock = safe.realClock !== undefined && safe.realClock !== null;
+    const hasUseRealClock = safe.useRealClock !== undefined && safe.useRealClock !== null;
+    if (hasRealClock && typeof safe.realClock !== "boolean") {
+      throw new TypeError("opts.realClock 必须为 boolean");
+    }
+    if (hasUseRealClock && typeof safe.useRealClock !== "boolean") {
+      throw new TypeError("opts.useRealClock 必须为 boolean");
+    }
+    if (hasRealClock && hasUseRealClock && safe.realClock !== safe.useRealClock) {
+      throw new TypeError("opts.realClock 与 opts.useRealClock 取值冲突");
+    }
+    const realClockOpt = hasRealClock
+      ? safe.realClock
+      : hasUseRealClock
+        ? safe.useRealClock
+        : undefined;
+
+    const primaryTimeSetters = [];
+    if (safe.timeNs !== undefined && safe.timeNs !== null) {
+      primaryTimeSetters.push(["timeNs", safe.timeNs]);
+    }
+    if (safe.timeNanos !== undefined && safe.timeNanos !== null) {
+      primaryTimeSetters.push(["timeNanos", safe.timeNanos]);
+    }
+    if (safe.timeMs !== undefined && safe.timeMs !== null) {
+      primaryTimeSetters.push(["timeMs", safe.timeMs]);
+    }
+    if (safe.timeMillis !== undefined && safe.timeMillis !== null) {
+      primaryTimeSetters.push(["timeMillis", safe.timeMillis]);
+    }
+    if (safe.timeSecs !== undefined && safe.timeSecs !== null) {
+      primaryTimeSetters.push(["timeSecs", safe.timeSecs]);
+    }
+    if (primaryTimeSetters.length > 1) {
+      throw new TypeError("时间初值参数互斥，只能指定 timeNs/timeNanos/timeMs/timeMillis/timeSecs 中的一项");
+    }
+    if (realClockOpt === true && primaryTimeSetters.length > 0) {
+      throw new TypeError("realClock: true 不能与固定虚拟时间初值参数同时指定");
+    }
+
+    let primary = null;
+    if (primaryTimeSetters.length === 1) {
+      const [kind, val] = primaryTimeSetters[0];
+      if (kind === "timeNs" || kind === "timeNanos") {
+        const nsBig = prevalidateU64ClockArg(val, "opts." + kind);
+        primary = ["ns", nsBig];
+      } else if (kind === "timeMs" || kind === "timeMillis") {
+        const msBig = prevalidateU64ClockArg(val, "opts." + kind);
+        if (msBig * 1000000n > 18446744073709551615n) {
+          throw new RangeError("opts." + kind + " 转换为纳秒后超出 u64 上限");
+        }
+        primary = ["ms", msBig];
+      } else {
+        if (typeof val !== "number" || !Number.isFinite(val) || val < 0) {
+          throw new TypeError("opts.timeSecs 必须为非负有限数字");
+        }
+        const wholeF = Math.trunc(val);
+        if (wholeF > 18446744073) {
+          throw new RangeError("opts.timeSecs 超出 64 位纳秒时间戳上限");
+        }
+        let wholeBig = BigInt(wholeF);
+        let subNs = BigInt(Math.round((val - wholeF) * 1e9));
+        if (subNs >= 1000000000n) {
+          wholeBig += 1n;
+          subNs -= 1000000000n;
+        }
+        if (wholeBig * 1000000000n + subNs > 18446744073709551615n) {
+          throw new RangeError("opts.timeSecs 转换为纳秒后超出 u64 上限");
+        }
+        primary = ["secs", val];
+      }
+    }
+
+    const hasClockStepNs = safe.clockStepNs !== undefined && safe.clockStepNs !== null;
+    const hasClockStepNanos = safe.clockStepNanos !== undefined && safe.clockStepNanos !== null;
+    if (hasClockStepNs && hasClockStepNanos) {
+      throw new TypeError("opts.clockStepNs 与 opts.clockStepNanos 互斥，只能指定一项");
+    }
+    const clockStep = hasClockStepNs
+      ? prevalidateU64ClockArg(safe.clockStepNs, "opts.clockStepNs")
+      : hasClockStepNanos
+        ? prevalidateU64ClockArg(safe.clockStepNanos, "opts.clockStepNanos")
+        : undefined;
+
+    const hasBootTimeNs = safe.bootTimeNs !== undefined && safe.bootTimeNs !== null;
+    const hasBootNs = safe.bootNs !== undefined && safe.bootNs !== null;
+    if (hasBootTimeNs && hasBootNs) {
+      throw new TypeError("opts.bootTimeNs 与 opts.bootNs 互斥，只能指定一项");
+    }
+    const bootTimeNs = hasBootTimeNs
+      ? prevalidateU64ClockArg(safe.bootTimeNs, "opts.bootTimeNs")
+      : hasBootNs
+        ? prevalidateU64ClockArg(safe.bootNs, "opts.bootNs")
+        : undefined;
+
+    const realtimeOffsetNs =
+      safe.realtimeOffsetNs !== undefined && safe.realtimeOffsetNs !== null
+        ? prevalidateI64ClockArg(safe.realtimeOffsetNs, "opts.realtimeOffsetNs")
+        : undefined;
+
+    return { realClockOpt, primary, clockStep, bootTimeNs, realtimeOffsetNs };
+  }
+
+  function buildEmuHandle(emuId, opts = {}, tapeCheckpoint = null, prevalidatedClock = null) {
       const backend = __native.emuBackend(emuId);
       const supportsTrace = backend === "unicorn";
       const supportsGdb = backend === "unicorn";
@@ -377,8 +550,28 @@
       } else if (__native.isDefaultFreezeLayout()) {
         __native.memSetFreezeLayout(emuId, true);
       }
-      if (opts.realClock !== undefined) {
-        __native.vfsUseRealClock(emuId, Boolean(opts.realClock));
+      const parsedClock = prevalidatedClock || parseClockOpts(opts);
+      if (parsedClock.realClockOpt !== undefined) {
+        __native.vfsUseRealClock(emuId, parsedClock.realClockOpt);
+      }
+      if (parsedClock.primary !== null) {
+        const [kind, val] = parsedClock.primary;
+        if (kind === "ns") {
+          __native.vfsSetTimeNanos(emuId, val);
+        } else if (kind === "ms") {
+          __native.vfsSetTimeMillis(emuId, val);
+        } else {
+          __native.vfsSetTime(emuId, val);
+        }
+      }
+      if (parsedClock.clockStep !== undefined) {
+        __native.vfsSetClockStepNanos(emuId, parsedClock.clockStep);
+      }
+      if (parsedClock.realtimeOffsetNs !== undefined) {
+        __native.vfsSetRealtimeOffsetNanos(emuId, parsedClock.realtimeOffsetNs);
+      }
+      if (parsedClock.bootTimeNs !== undefined) {
+        __native.vfsSetBootTimeNanos(emuId, parsedClock.bootTimeNs);
       }
       if (opts.net !== undefined) {
         __native.netConfigure(emuId, opts.net);
@@ -907,10 +1100,80 @@
             __native.vfsMountOverlay(emuId, String(guestDir), String(hostDir));
           },
           setTime(unixSecs) {
-            __native.vfsSetTime(emuId, Number(unixSecs));
+            if (
+              unixSecs !== null &&
+              typeof unixSecs === "object" &&
+              !Array.isArray(unixSecs) &&
+              "sec" in unixSecs
+            ) {
+              __native.vfsSetTimeSpec(
+                emuId,
+                unixSecs.sec,
+                unixSecs.nsec === undefined ? 0 : unixSecs.nsec
+              );
+            } else if (typeof unixSecs === "number") {
+              __native.vfsSetTime(emuId, unixSecs);
+            } else {
+              throw new TypeError("setTime 参数必须为有限数字 unixSecs 或 { sec, nsec } 对象");
+            }
+          },
+          setTimeNanos(unixNs) {
+            __native.vfsSetTimeNanos(emuId, unixNs);
+          },
+          setTimeNs(unixNs) {
+            __native.vfsSetTimeNanos(emuId, unixNs);
+          },
+          setTimeMillis(unixMs) {
+            __native.vfsSetTimeMillis(emuId, unixMs);
+          },
+          setTimeMs(unixMs) {
+            __native.vfsSetTimeMillis(emuId, unixMs);
+          },
+          setTimeSpec(secs, nanos = 0) {
+            __native.vfsSetTimeSpec(emuId, secs, nanos);
+          },
+          getTimeNanos() {
+            return __native.vfsGetTimeNanos(emuId);
+          },
+          getTimeNs() {
+            return __native.vfsGetTimeNanos(emuId);
+          },
+          getTime() {
+            const info = __native.vfsGetTimeInfo(emuId);
+            return info.unixSecs + info.subsecNanos / 1e9;
+          },
+          timeInfo() {
+            return __native.vfsGetTimeInfo(emuId);
+          },
+          advanceTimeNanos(deltaNs) {
+            return __native.vfsAdvanceTimeNanos(emuId, deltaNs);
+          },
+          advanceTimeNs(deltaNs) {
+            return __native.vfsAdvanceTimeNanos(emuId, deltaNs);
+          },
+          setClockStepNanos(stepNs) {
+            __native.vfsSetClockStepNanos(emuId, stepNs);
+          },
+          setClockStepNs(stepNs) {
+            __native.vfsSetClockStepNanos(emuId, stepNs);
+          },
+          setBootTimeNanos(bootNs) {
+            __native.vfsSetBootTimeNanos(emuId, bootNs);
+          },
+          setBootTimeNs(bootNs) {
+            __native.vfsSetBootTimeNanos(emuId, bootNs);
+          },
+          setRealtimeOffsetNanos(offsetNs) {
+            __native.vfsSetRealtimeOffsetNanos(emuId, offsetNs);
+          },
+          setRealtimeOffsetNs(offsetNs) {
+            __native.vfsSetRealtimeOffsetNanos(emuId, offsetNs);
           },
           useRealClock(enabled = true) {
-            __native.vfsUseRealClock(emuId, Boolean(enabled));
+            if (typeof enabled !== "boolean") {
+              throw new TypeError("useRealClock 参数必须为 boolean");
+            }
+            __native.vfsUseRealClock(emuId, enabled);
           },
           setDevice(presetOrObj) {
             __native.vfsSetDevice(emuId, presetOrObj);
@@ -1513,17 +1776,20 @@
       return __native.asmRelocate(bytes, oldPc, newPc);
     },
     create(opts = {}) {
-      const packageName = opts.packageName || "com.example.app";
-      const searchPaths = Array.isArray(opts.searchPaths) ? opts.searchPaths.map(String) : [];
-      const hleAccel = opts.hleAccel !== undefined ? Boolean(opts.hleAccel) : true;
-      const heapSize = opts.heapSize !== undefined ? Number(opts.heapSize) : 32 * 1024 * 1024;
+      const safeOpts = opts && typeof opts === "object" ? opts : {};
+      const parsedClock = parseClockOpts(safeOpts);
+      const packageName = safeOpts.packageName || "com.example.app";
+      const searchPaths = Array.isArray(safeOpts.searchPaths) ? safeOpts.searchPaths.map(String) : [];
+      const hleAccel = safeOpts.hleAccel !== undefined ? Boolean(safeOpts.hleAccel) : true;
+      const heapSize = safeOpts.heapSize !== undefined ? Number(safeOpts.heapSize) : 32 * 1024 * 1024;
       const requestedBackend =
-        opts.backend !== undefined && opts.backend !== null ? String(opts.backend) : "unicorn";
+        safeOpts.backend !== undefined && safeOpts.backend !== null ? String(safeOpts.backend) : "unicorn";
       const emuId = __native.emuCreate(packageName, searchPaths, hleAccel, heapSize, requestedBackend);
-      return buildEmuHandle(emuId, opts, null);
+      return buildEmuHandle(emuId, safeOpts, null, parsedClock);
     },
     loadTape(path, opts = {}) {
-      const safeOpts = opts || {};
+      const safeOpts = opts && typeof opts === "object" ? opts : {};
+      const parsedClock = parseClockOpts(safeOpts);
       const backend =
         safeOpts.backend !== undefined && safeOpts.backend !== null
           ? String(safeOpts.backend)
@@ -1533,7 +1799,7 @@
         ? safeOpts.searchPaths.map(String)
         : null;
       const res = __native.emuLoadTape(String(path), checkpoint, backend, searchPaths);
-      return buildEmuHandle(res.emuId, safeOpts, res.checkpoint);
+      return buildEmuHandle(res.emuId, safeOpts, res.checkpoint, parsedClock);
     },
     inspectTape(path) {
       return __native.emuInspectTape(String(path));

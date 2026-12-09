@@ -846,6 +846,125 @@ where
     }
 }
 
+/// 按跳板地址分发 JNI 槽位，并在命中内置时钟方法时按需采样 `VirtualFs` 纳秒时钟（保证 TT 录制/回放 lockstep 且非时钟调用零开销）
+pub(crate) fn dispatch_jni_slot_with_clock<B, D, F>(
+    uc: &mut B,
+    slot_addr: u64,
+    get_state: &mut F,
+) -> bool
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut JniVm, &mut MemoryManager, &mut crate::os::VirtualFs),
+{
+    if slot_addr < JNI_TRAMPOLINE_BASE || !(slot_addr - JNI_TRAMPOLINE_BASE).is_multiple_of(4) {
+        return false;
+    }
+    let raw_slot = ((slot_addr - JNI_TRAMPOLINE_BASE) / 4) as usize;
+    let env_range = ENV_TRAMPOLINE_SLOT_OFFSET..ENV_TRAMPOLINE_SLOT_OFFSET + ENV_SLOT_COUNT;
+    if raw_slot < VM_SLOT_COUNT {
+        dispatch_java_vm(uc, raw_slot, &mut |d| {
+            let (vm, mem, _) = get_state(d);
+            (vm, mem)
+        });
+        true
+    } else if env_range.contains(&raw_slot) {
+        let env_slot = raw_slot - ENV_TRAMPOLINE_SLOT_OFFSET;
+        let clock_snap = maybe_sample_jni_clock_for_slot(uc, env_slot, get_state);
+        if let Some((mono_ns, realtime_ns, uptime_ns)) = clock_snap {
+            crate::jni::handler::with_jni_clock_snapshot(mono_ns, realtime_ns, uptime_ns, || {
+                dispatch_jni_env(uc, env_slot, &mut |d| {
+                    let (vm, mem, _) = get_state(d);
+                    (vm, mem)
+                });
+            });
+        } else {
+            dispatch_jni_env(uc, env_slot, &mut |d| {
+                let (vm, mem, _) = get_state(d);
+                (vm, mem)
+            });
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// 仅当当前 JNIEnv 槽位将调用内置时钟方法时，提前通过 `VirtualFs::sample_clock_snapshot_for_jni` 采样一次（兼容 TT EventLogBus lockstep）
+fn maybe_sample_jni_clock_for_slot<B, D, F>(
+    uc: &mut B,
+    slot: usize,
+    get_state: &mut F,
+) -> Option<(u64, u64, u64)>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut JniVm, &mut MemoryManager, &mut crate::os::VirtualFs),
+{
+    if !matches!(slot, 28..=30 | 52..=54 | 61..=63 | 82..=84 | 91..=93 | 132..=134) {
+        return None;
+    }
+    let x1 = uc.reg_read(RegisterARM64::X1).unwrap_or(0);
+    let x2 = uc.reg_read(RegisterARM64::X2).unwrap_or(0);
+    let x3 = if matches!(slot, 30 | 63 | 82..=84 | 91..=93) {
+        uc.reg_read(RegisterARM64::X3).unwrap_or(0)
+    } else {
+        0
+    };
+    let x4 = if slot == 93 {
+        uc.reg_read(RegisterARM64::X4).unwrap_or(0)
+    } else {
+        0
+    };
+    let (vm, _, vfs) = get_state(uc.get_data_mut());
+    let needs_clock = match slot {
+        // CallStaticLongMethod / V / A
+        132..=134 => vm.methods.get(&x2).is_some_and(|m| {
+            let cls = vm.resolve_class_name(JObjectRef(x1));
+            matches!(
+                (cls.as_str(), m.name.as_str()),
+                ("java/lang/System", "currentTimeMillis" | "nanoTime")
+                    | (
+                        "android/os/SystemClock",
+                        "uptimeMillis" | "elapsedRealtime" | "elapsedRealtimeNanos"
+                    )
+            )
+        }),
+        // NewObject / V / A: java/util/Date.<init>()（不含有效 (J)V 显式毫秒构造）
+        28..=30 => vm.methods.get(&x2).is_some_and(|m| {
+            vm.resolve_class_name(JObjectRef(x1)) == "java/util/Date"
+                && (!m.sig.starts_with("(J") || (slot == 30 && x3 == 0))
+        }),
+        // CallVoidMethod / CallNonvirtualVoidMethod: AllocObject("java/util/Date") 后调用 <init>()
+        61..=63 | 91..=93 => {
+            let mid = if slot >= 91 { x3 } else { x2 };
+            let is_a = slot == 63 || slot == 93;
+            let a_ptr = if slot == 93 { x4 } else { x3 };
+            vm.methods.get(&mid).is_some_and(|m| {
+                m.name == "<init>" && (!m.sig.starts_with("(J") || (is_a && a_ptr == 0))
+            }) && matches!(
+                vm.objects.get(JObjectRef(x1)),
+                Some(JObject::Custom { class_name, .. }) if class_name == "java/util/Date"
+            )
+        }
+        // CallLongMethod / CallNonvirtualLongMethod: java/util/Date.getTime() (仅当对象尚未记录合法 Long time 字段)
+        52..=54 | 82..=84 => {
+            let mid = if slot >= 82 { x3 } else { x2 };
+            vm.methods.get(&mid).is_some_and(|m| m.name == "getTime")
+                && matches!(
+                    vm.objects.get(JObjectRef(x1)),
+                    Some(JObject::Custom { class_name, fields })
+                        if class_name == "java/util/Date"
+                            && !matches!(fields.get("time"), Some(JValue::Long(_)))
+                )
+        }
+        _ => false,
+    };
+    if needs_clock {
+        Some(vfs.sample_clock_snapshot_for_jni())
+    } else {
+        None
+    }
+}
+
 /// 挂载 JNI 跳板区 Code Hook
 pub fn attach_jni_hook<'a, D, F>(
     uc: &mut Unicorn<'a, D>,

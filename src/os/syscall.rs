@@ -37,6 +37,8 @@ pub const SYS_SET_TID_ADDRESS: u64 = 96;
 pub const SYS_FUTEX: u64 = 98;
 pub const SYS_NANOSLEEP: u64 = 101;
 pub const SYS_CLOCK_GETTIME: u64 = 113;
+pub const SYS_CLOCK_GETRES: u64 = 114;
+pub const SYS_CLOCK_NANOSLEEP: u64 = 115;
 pub const SYS_PTRACE: u64 = 117;
 pub const SYS_SCHED_YIELD: u64 = 124;
 pub const SYS_TKILL: u64 = 130;
@@ -883,13 +885,25 @@ where
         // 虚拟时钟加速：`nanosleep(req, rem)` 不做真实宿主睡眠，直接将虚拟单调时钟快进对应纳秒
         SYS_NANOSLEEP => {
             let req_addr = args[0];
+            let rem_addr = args[1];
             let mut ts = [0u8; 16];
-            if req_addr != 0 && uc.mem_read(req_addr, &mut ts).is_ok() {
-                let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8])).max(0) as u64;
-                let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8])).max(0) as u64;
-                let delta_ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
+            if req_addr == 0 || uc.mem_read(req_addr, &mut ts).is_err() {
+                return -14; // -EFAULT
+            }
+            let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+            let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                return EINVAL;
+            }
+            let delta_ns = (sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nsec as u64);
+            {
                 let (_, vfs) = get_state(uc.get_data_mut());
-                vfs.mono_clock_ns = vfs.mono_clock_ns.saturating_add(delta_ns);
+                vfs.advance_clock_nanos(delta_ns);
+            }
+            if rem_addr != 0 && rem_addr != req_addr {
+                let _ = uc.mem_write(rem_addr, &[0u8; 16]);
             }
             0
         }
@@ -971,10 +985,23 @@ where
         }
         SYS_CLOCK_GETTIME => {
             // clock_gettime(clk_id, struct timespec *tp) -> { tv_sec: i64, tv_nsec: i64 }
+            let clk_id = args[0] as i32;
             let tp_addr = args[1];
+            {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                if let Err(e) = vfs.clock_resolution_ns(clk_id) {
+                    return e;
+                }
+            }
+            if tp_addr == 0 {
+                return -14; // -EFAULT
+            }
             let ns = {
                 let (_, vfs) = get_state(uc.get_data_mut());
-                vfs.current_clock_ns()
+                match vfs.current_clock_ns_for_id(clk_id) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                }
             };
             let sec = (ns / 1_000_000_000) as i64;
             let nsec = (ns % 1_000_000_000) as i64;
@@ -982,15 +1009,73 @@ where
             buf[0..8].copy_from_slice(&sec.to_le_bytes());
             buf[8..16].copy_from_slice(&nsec.to_le_bytes());
             if uc.mem_write(tp_addr, &buf).is_err() {
+                return -14; // -EFAULT
+            }
+            0
+        }
+        SYS_CLOCK_GETRES => {
+            // clock_getres(clk_id, struct timespec *res) -> 1ns 分辨率（_COARSE 为 1ms）
+            let clk_id = args[0] as i32;
+            let res_addr = args[1];
+            let res_ns = {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                match vfs.clock_resolution_ns(clk_id) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                }
+            };
+            if res_addr != 0 {
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&0i64.to_le_bytes());
+                buf[8..16].copy_from_slice(&(res_ns as i64).to_le_bytes());
+                if uc.mem_write(res_addr, &buf).is_err() {
+                    return -14; // -EFAULT
+                }
+            }
+            0
+        }
+        SYS_CLOCK_NANOSLEEP => {
+            // clock_nanosleep(clk_id, flags, const struct timespec *req, struct timespec *rem)
+            let clk_id = args[0] as i32;
+            let flags = args[1] as u32;
+            let req_addr = args[2];
+            let rem_addr = args[3];
+            {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                if let Err(e) = vfs.validate_clock_nanosleep_id(clk_id) {
+                    return e;
+                }
+            }
+            let mut ts = [0u8; 16];
+            if req_addr == 0 || uc.mem_read(req_addr, &mut ts).is_err() {
+                return -14; // -EFAULT
+            }
+            let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+            let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
                 return EINVAL;
+            }
+            let req_ns = (sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nsec as u64);
+            let abs_time = (flags & 1) != 0;
+            {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                if let Err(e) = vfs.clock_nanosleep(clk_id, abs_time, req_ns) {
+                    return e;
+                }
+            }
+            if !abs_time && rem_addr != 0 && rem_addr != req_addr {
+                let _ = uc.mem_write(rem_addr, &[0u8; 16]);
             }
             0
         }
         SYS_GETTIMEOFDAY => {
             let tv_addr = args[0];
+            let tz_addr = args[1];
             let ns = {
                 let (_, vfs) = get_state(uc.get_data_mut());
-                vfs.current_clock_ns()
+                vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns)
             };
             let sec = (ns / 1_000_000_000) as i64;
             let usec = ((ns % 1_000_000_000) / 1_000) as i64;
@@ -998,7 +1083,10 @@ where
             buf[0..8].copy_from_slice(&sec.to_le_bytes());
             buf[8..16].copy_from_slice(&usec.to_le_bytes());
             if tv_addr != 0 && uc.mem_write(tv_addr, &buf).is_err() {
-                return EINVAL;
+                return -14; // -EFAULT
+            }
+            if tz_addr != 0 && uc.mem_write(tz_addr, &[0u8; 8]).is_err() {
+                return -14; // -EFAULT
             }
             0
         }

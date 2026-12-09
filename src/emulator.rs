@@ -27,7 +27,7 @@ use crate::crash::{BreadcrumbRing, CrashReport};
 use crate::diag::EnvDiag;
 use crate::error::{EmuError, EmuResult};
 use crate::jni::env::{JNI_TRAMPOLINE_BASE, JNI_TRAMPOLINE_SIZE};
-use crate::jni::{dispatch_jni_slot, DefaultJniHandler, JObjectRef, JniHandler, JniVm};
+use crate::jni::{DefaultJniHandler, JObjectRef, JniHandler, JniVm};
 #[cfg(feature = "apk")]
 use crate::loader::ApkPackage;
 use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
@@ -125,7 +125,9 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             if uc.get_data().tt_stopped_at_pc {
                 return;
             }
-            dispatch_jni_slot(uc, addr, &mut |s| (&mut s.jni, &mut s.mem));
+            crate::jni::env::dispatch_jni_slot_with_clock(uc, addr, &mut |s| {
+                (&mut s.jni, &mut s.mem, &mut s.vfs)
+            });
         },
     )?;
     Ok((tramp_id, jni_id))
@@ -141,6 +143,11 @@ pub struct AndroidEmulatorBuilder {
     enable_hle_accel: bool,
     jni_handler: Box<dyn JniHandler>,
     device_profile: Option<DeviceProfile>,
+    initial_time_ns: Option<u64>,
+    clock_step_ns: Option<u64>,
+    realtime_offset_ns: Option<i64>,
+    boot_time_ns: Option<u64>,
+    use_real_clock: Option<bool>,
     trace_capacity: usize,
     trace_level: TraceLevel,
     auto_attach_trace: bool,
@@ -163,6 +170,11 @@ impl AndroidEmulatorBuilder {
             enable_hle_accel: true,
             jni_handler: Box::new(DefaultJniHandler),
             device_profile: None,
+            initial_time_ns: None,
+            clock_step_ns: None,
+            realtime_offset_ns: None,
+            boot_time_ns: None,
+            use_real_clock: None,
             trace_capacity: 65_536,
             trace_level: TraceLevel::RegDelta,
             auto_attach_trace: false,
@@ -212,6 +224,45 @@ impl AndroidEmulatorBuilder {
         self
     }
 
+    /// 设置初始虚拟时间（Unix 纳秒），并切回确定性虚拟时钟模式
+    pub fn time_nanos(mut self, unix_ns: u64) -> Self {
+        self.initial_time_ns = Some(unix_ns);
+        self.use_real_clock = Some(false);
+        self
+    }
+
+    /// 设置初始虚拟时间（Unix 秒），并切回确定性虚拟时钟模式
+    pub fn time_secs(self, unix_secs: u64) -> Self {
+        self.time_nanos(unix_secs.saturating_mul(1_000_000_000))
+    }
+
+    /// 设置确定性虚拟时钟每次读取的纳秒步进（`0` 为冻结精确时间，`1` 为每读 +1ns，默认 `1_000_000`）
+    pub fn clock_step_nanos(mut self, step_ns: u64) -> Self {
+        self.clock_step_ns = Some(step_ns);
+        self
+    }
+
+    /// 设置 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移
+    pub fn realtime_offset_nanos(mut self, offset_ns: i64) -> Self {
+        self.realtime_offset_ns = Some(offset_ns);
+        self
+    }
+
+    /// 单独设置虚拟开机时间戳（Unix 纳秒）
+    pub fn boot_time_nanos(mut self, boot_ns: u64) -> Self {
+        self.boot_time_ns = Some(boot_ns);
+        self
+    }
+
+    /// 切换是否使用宿主机真实纳秒时钟
+    pub fn use_real_clock(mut self, enabled: bool) -> Self {
+        self.use_real_clock = Some(enabled);
+        if enabled {
+            self.initial_time_ns = None;
+        }
+        self
+    }
+
     /// 启用内存模式 Trace（指定预分配条数与分层级别）
     pub fn with_memory_trace(mut self, capacity: usize, level: TraceLevel) -> Self {
         self.trace_capacity = capacity;
@@ -237,6 +288,21 @@ impl AndroidEmulatorBuilder {
         if let Some(profile) = self.device_profile {
             vfs.apply_device_profile(profile.clone());
             jni.set_device_profile(profile);
+        }
+        if let Some(real) = self.use_real_clock {
+            vfs.set_use_real_clock(real);
+        }
+        if let Some(ns) = self.initial_time_ns {
+            vfs.set_clock_nanos(ns);
+        }
+        if let Some(step) = self.clock_step_ns {
+            vfs.set_clock_step_nanos(step);
+        }
+        if let Some(off) = self.realtime_offset_ns {
+            vfs.set_realtime_offset_nanos(off);
+        }
+        if let Some(boot_ns) = self.boot_time_ns {
+            vfs.set_boot_clock_nanos(boot_ns);
         }
         let tracer = BinaryTracer::new_in_memory_with_level(self.trace_capacity, self.trace_level);
 
@@ -798,9 +864,11 @@ impl AndroidEmulator {
                     }
                     SVC_IMM_JNI_TRAMPOLINE => {
                         let slot_addr = next_pc.wrapping_sub(4);
-                        dispatch_jni_slot(&mut self.engine, slot_addr, &mut |s| {
-                            (&mut s.jni, &mut s.mem)
-                        });
+                        crate::jni::env::dispatch_jni_slot_with_clock(
+                            &mut self.engine,
+                            slot_addr,
+                            &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
+                        );
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
                             return self.engine.reg_read(RegisterARM64::X0);
                         }
@@ -1369,6 +1437,56 @@ impl AndroidEmulator {
 
     pub fn vfs_mut(&mut self) -> &mut VirtualFs {
         &mut self.engine.get_data_mut().vfs
+    }
+
+    /// 设置虚拟时钟基准（Unix 纳秒），自动关闭 `use_real_clock`
+    pub fn set_time_nanos(&mut self, unix_ns: u64) {
+        self.vfs_mut().set_clock_nanos(unix_ns);
+    }
+
+    /// 设置虚拟时钟基准（Unix 毫秒），自动关闭 `use_real_clock`
+    pub fn set_time_millis(&mut self, unix_ms: u64) {
+        self.vfs_mut().set_clock_millis(unix_ms);
+    }
+
+    /// 设置虚拟时钟基准（Unix 秒），自动关闭 `use_real_clock`
+    pub fn set_time_secs(&mut self, unix_secs: u64) {
+        self.vfs_mut().set_clock_secs(unix_secs);
+    }
+
+    /// 按 `(secs, nanos)` 精确设置虚拟时钟基准（无浮点精度损失）
+    pub fn set_time_spec(&mut self, secs: u64, nanos: u32) {
+        self.vfs_mut().set_clock_timespec(secs, nanos);
+    }
+
+    /// 设置确定性虚拟时钟每次读取的纳秒步进（`0` = 冻结精确纳秒，`1` = +1ns，默认 `1_000_000`）
+    pub fn set_clock_step_nanos(&mut self, step_ns: u64) {
+        self.vfs_mut().set_clock_step_nanos(step_ns);
+    }
+
+    /// 单独设置虚拟开机时间戳（纳秒）
+    pub fn set_boot_time_nanos(&mut self, boot_ns: u64) {
+        self.vfs_mut().set_boot_clock_nanos(boot_ns);
+    }
+
+    /// 设置 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移
+    pub fn set_realtime_offset_nanos(&mut self, offset_ns: i64) {
+        self.vfs_mut().set_realtime_offset_nanos(offset_ns);
+    }
+
+    /// 切换是否使用宿主机真实纳秒时钟
+    pub fn set_use_real_clock(&mut self, enabled: bool) {
+        self.vfs_mut().set_use_real_clock(enabled);
+    }
+
+    /// 将虚拟时钟向前推进精确 `delta_ns` 纳秒，返回推进后的当前时间戳（纳秒）
+    pub fn advance_time_nanos(&mut self, delta_ns: u64) -> u64 {
+        self.vfs_mut().advance_clock_nanos(delta_ns)
+    }
+
+    /// 非破坏性查看当前虚拟/真实时间戳（纳秒）
+    pub fn time_nanos(&self) -> u64 {
+        self.vfs().clock_nanos()
     }
 
     /// 统一应用设备画像，同步更新 VFS（系统属性、`/proc/*`、`uname`）与 JNI（`android/os/Build`）

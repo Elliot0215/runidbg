@@ -117,10 +117,14 @@ pub enum HleBuiltin {
     Getenv,
     Time,
     ClockGettime,
+    ClockGetres,
+    ClockNanosleep,
+    TimespecGet,
     Gettimeofday,
     LocaltimeR,
     Sleep,
     Usleep,
+    Nanosleep,
     Syscall,
     CxaAtexit,
     NoopZero,
@@ -173,16 +177,19 @@ pub enum HleBuiltin {
     Compress,
     Compress2,
     Uncompress,
+    Uncompress2,
     DeflateInit,
     DeflateInit2,
     Deflate,
     DeflateEnd,
     DeflateReset,
+    DeflateBound,
     InflateInit,
     InflateInit2,
     Inflate,
     InflateEnd,
     InflateReset,
+    InflateReset2,
     // POSIX Socket / EventLoop / DNS / 虚拟网卡 HLE
     Socket,
     Bind,
@@ -356,10 +363,14 @@ impl HleBuiltin {
             "getuid" | "geteuid" | "getgid" | "getegid" => Some(Self::Getuid),
             "time" => Some(Self::Time),
             "clock_gettime" => Some(Self::ClockGettime),
+            "clock_getres" => Some(Self::ClockGetres),
+            "clock_nanosleep" => Some(Self::ClockNanosleep),
+            "timespec_get" => Some(Self::TimespecGet),
             "gettimeofday" => Some(Self::Gettimeofday),
             "localtime_r" | "gmtime_r" => Some(Self::LocaltimeR),
             "sleep" => Some(Self::Sleep),
             "usleep" => Some(Self::Usleep),
+            "nanosleep" => Some(Self::Nanosleep),
             "syscall" => Some(Self::Syscall),
             "__cxa_atexit" | "__cxa_finalize" | "atexit" => Some(Self::CxaAtexit),
             "__stack_chk_fail" => Some(Self::StackChkFail),
@@ -438,17 +449,20 @@ impl HleBuiltin {
             "compressBound" => Some(Self::CompressBound),
             "compress" => Some(Self::Compress),
             "compress2" => Some(Self::Compress2),
-            "uncompress" | "uncompress2" => Some(Self::Uncompress),
+            "uncompress" => Some(Self::Uncompress),
+            "uncompress2" => Some(Self::Uncompress2),
             "deflateInit_" => Some(Self::DeflateInit),
             "deflateInit2_" => Some(Self::DeflateInit2),
             "deflate" => Some(Self::Deflate),
             "deflateEnd" => Some(Self::DeflateEnd),
             "deflateReset" => Some(Self::DeflateReset),
+            "deflateBound" => Some(Self::DeflateBound),
             "inflateInit_" => Some(Self::InflateInit),
             "inflateInit2_" => Some(Self::InflateInit2),
             "inflate" => Some(Self::Inflate),
             "inflateEnd" => Some(Self::InflateEnd),
             "inflateReset" => Some(Self::InflateReset),
+            "inflateReset2" => Some(Self::InflateReset2),
             "socket" => Some(Self::Socket),
             "bind" => Some(Self::Bind),
             "listen" => Some(Self::Listen),
@@ -628,17 +642,230 @@ pub(crate) struct AssetDirStream {
     pub name_buf: u64,
 }
 
-enum ZlibStreamState {
-    Deflate {
-        compress: flate2::Compress,
-        level: u32,
-        zlib_header: bool,
-    },
-    Inflate {
-        decompress: flate2::Decompress,
+/// 基于随仓静态编译标准 C `zlib 1.4`（`-DZ_PREFIX`）的流式 `z_stream` RAII 封装，
+/// 保证 `deflate*`/`inflate*` 全平台（含 macOS/Windows/Linux）与 Android 标准 `libz` 字节级一致、
+/// 零 `crc32` 符号冲突且自动释放底层状态。
+struct ZlibStreamState {
+    raw: Box<crate::loader::stock_zlib::z_stream>,
+    /// gzip 模式（`window_bits > 15`）下显式绑定 `os = 3` (Unix/Linux/Android)，
+    /// 避免 macOS (`0x13`) / Windows (`0x0a`) 宿主机 `OS_CODE` 泄漏到模拟输出。
+    gz_head: Option<Box<crate::loader::stock_zlib::gz_header>>,
+    /// 64 位独立累计输入/输出字节数，避免 Windows LLP64 下 32 位 `c_ulong` 在 >4 GiB 流中回绕。
+    total_in: u64,
+    total_out: u64,
+    is_deflate: bool,
+    finished: bool,
+}
+
+// `z_stream` 与 `gz_header` 内部状态仅归本句柄独占且 `next_in`/`next_out` 在每次调用结束后即清零，跨线程移动安全。
+unsafe impl Send for ZlibStreamState {}
+
+impl ZlibStreamState {
+    fn new_deflate(
+        level: i32,
+        method: i32,
         window_bits: i32,
-        gzip_header_pending: bool,
-    },
+        mem_level: i32,
+        strategy: i32,
+    ) -> Result<Self, i32> {
+        use crate::loader::stock_zlib as sz;
+        // SAFETY: `sz::z_stream` 的函数指针字段均为 `Option<extern "C" fn(...)>`，全零初始化完全合法。
+        let mut raw: Box<sz::z_stream> = Box::new(unsafe { std::mem::zeroed() });
+        let rc = unsafe {
+            sz::z_deflateInit2_(
+                raw.as_mut(),
+                level,
+                method,
+                window_bits,
+                mem_level,
+                strategy,
+                sz::z_zlibVersion(),
+                std::mem::size_of::<sz::z_stream>() as std::ffi::c_int,
+            )
+        };
+        if rc == sz::Z_OK {
+            let gz_head = if window_bits > 15 {
+                let mut head: Box<sz::gz_header> = Box::new(unsafe { std::mem::zeroed() });
+                head.os = sz::GZIP_OS_UNIX;
+                let hrc = unsafe { sz::z_deflateSetHeader(raw.as_mut(), head.as_mut()) };
+                if hrc != sz::Z_OK {
+                    unsafe {
+                        sz::z_deflateEnd(raw.as_mut());
+                    }
+                    return Err(hrc);
+                }
+                Some(head)
+            } else {
+                None
+            };
+            Ok(Self {
+                raw,
+                gz_head,
+                total_in: 0,
+                total_out: 0,
+                is_deflate: true,
+                finished: false,
+            })
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn new_inflate(window_bits: i32) -> Result<Self, i32> {
+        use crate::loader::stock_zlib as sz;
+        // SAFETY: `sz::z_stream` 的函数指针字段均为 `Option<extern "C" fn(...)>`，全零初始化完全合法。
+        let mut raw: Box<sz::z_stream> = Box::new(unsafe { std::mem::zeroed() });
+        let rc = unsafe {
+            sz::z_inflateInit2_(
+                raw.as_mut(),
+                window_bits,
+                sz::z_zlibVersion(),
+                std::mem::size_of::<sz::z_stream>() as std::ffi::c_int,
+            )
+        };
+        if rc == sz::Z_OK {
+            Ok(Self {
+                raw,
+                gz_head: None,
+                total_in: 0,
+                total_out: 0,
+                is_deflate: false,
+                finished: false,
+            })
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn step(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        flush: i32,
+    ) -> (usize, usize, i32, u64, u64, i32, u64) {
+        use crate::loader::stock_zlib as sz;
+        let before_in = self.raw.total_in;
+        let before_out = self.raw.total_out;
+        let dummy_in: u8 = 0;
+        let mut dummy_out: u8 = 0;
+        // 合法非空 Guest 指针搭配 `avail_out == 0` 时，必须传入非空宿主哨兵指针（`avail_out = 0`），
+        // 避免标准 zlib 因 `next_out == NULL` 误返 `Z_STREAM_ERROR` 而非 `Z_BUF_ERROR`/`Z_OK`/`Z_STREAM_END`。
+        self.raw.next_in = if input.is_empty() {
+            &dummy_in as *const u8 as *mut u8
+        } else {
+            input.as_ptr() as *mut u8
+        };
+        self.raw.avail_in = input.len() as std::ffi::c_uint;
+        self.raw.next_out = if output.is_empty() {
+            &mut dummy_out as *mut u8
+        } else {
+            output.as_mut_ptr()
+        };
+        self.raw.avail_out = output.len() as std::ffi::c_uint;
+        let rc = unsafe {
+            if self.is_deflate {
+                sz::z_deflate(self.raw.as_mut(), flush)
+            } else {
+                sz::z_inflate(self.raw.as_mut(), flush)
+            }
+        };
+        let consumed = (self.raw.total_in.wrapping_sub(before_in) as usize).min(input.len());
+        let produced = (self.raw.total_out.wrapping_sub(before_out) as usize).min(output.len());
+        self.total_in = self.total_in.wrapping_add(consumed as u64);
+        self.total_out = self.total_out.wrapping_add(produced as u64);
+        let data_type = self.raw.data_type;
+        let adler = sz::ulong_to_u64(self.raw.adler);
+        self.raw.next_in = std::ptr::null_mut();
+        self.raw.avail_in = 0;
+        self.raw.next_out = std::ptr::null_mut();
+        self.raw.avail_out = 0;
+        (
+            consumed,
+            produced,
+            rc,
+            self.total_in,
+            self.total_out,
+            data_type,
+            adler,
+        )
+    }
+
+    fn reset(&mut self) -> (i32, i32, u64) {
+        use crate::loader::stock_zlib as sz;
+        let rc = unsafe {
+            if self.is_deflate {
+                sz::z_deflateReset(self.raw.as_mut())
+            } else {
+                sz::z_inflateReset(self.raw.as_mut())
+            }
+        };
+        if rc == sz::Z_OK {
+            self.total_in = 0;
+            self.total_out = 0;
+            if let Some(ref mut head) = self.gz_head {
+                let _ = unsafe { sz::z_deflateSetHeader(self.raw.as_mut(), head.as_mut()) };
+            }
+        }
+        (rc, self.raw.data_type, sz::ulong_to_u64(self.raw.adler))
+    }
+
+    fn reset_inflate2(&mut self, window_bits: i32) -> (i32, i32, u64) {
+        use crate::loader::stock_zlib as sz;
+        if self.is_deflate {
+            return (
+                sz::Z_STREAM_ERROR,
+                self.raw.data_type,
+                sz::ulong_to_u64(self.raw.adler),
+            );
+        }
+        let rc = unsafe { sz::z_inflateReset2(self.raw.as_mut(), window_bits) };
+        if rc == sz::Z_OK {
+            self.total_in = 0;
+            self.total_out = 0;
+        }
+        (rc, self.raw.data_type, sz::ulong_to_u64(self.raw.adler))
+    }
+
+    fn deflate_bound(&mut self, source_len: u64) -> u64 {
+        use crate::loader::stock_zlib as sz;
+        let Ok(len) = usize::try_from(source_len) else {
+            return u64::MAX;
+        };
+        let strm_ptr = if self.is_deflate {
+            self.raw.as_mut()
+        } else {
+            std::ptr::null_mut()
+        };
+        unsafe { sz::z_deflateBound_z(strm_ptr, len) as u64 }
+    }
+
+    fn end(mut self) -> i32 {
+        use crate::loader::stock_zlib as sz;
+        self.finished = true;
+        unsafe {
+            if self.is_deflate {
+                sz::z_deflateEnd(self.raw.as_mut())
+            } else {
+                sz::z_inflateEnd(self.raw.as_mut())
+            }
+        }
+    }
+}
+
+impl Drop for ZlibStreamState {
+    fn drop(&mut self) {
+        use crate::loader::stock_zlib as sz;
+        if !self.finished {
+            self.finished = true;
+            unsafe {
+                if self.is_deflate {
+                    sz::z_deflateEnd(self.raw.as_mut());
+                } else {
+                    sz::z_inflateEnd(self.raw.as_mut());
+                }
+            }
+        }
+    }
 }
 
 /// 供 `dlopen`/`dlsym`/`dladdr`/`dl_iterate_phdr` 使用的已加载模块镜像信息
@@ -804,6 +1031,10 @@ impl TrampolineTable {
         self.data_symbols = snap.data_symbols.clone();
         self.next_data_addr = snap.next_data_addr;
         self.clear_transient_caches();
+    }
+
+    pub(crate) fn clear_zlib_streams(&mut self) {
+        self.zlib_streams.clear();
     }
 
     #[inline]
@@ -2960,14 +3191,19 @@ where
         }
         HleBuiltin::Sysinfo => {
             // int sysinfo(struct sysinfo *info)
-            let (errno_addr, info_buf) = {
-                let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, crate::os::syscall::build_linux_sysinfo(vfs))
-            };
-            if x0 == 0 || uc.mem_write(x0, &info_buf).is_err() {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if x0 == 0 {
                 c_errno_ret(uc, errno_addr, -14)
             } else {
-                0
+                let info_buf = {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    crate::os::syscall::build_linux_sysinfo(vfs)
+                };
+                if uc.mem_write(x0, &info_buf).is_err() {
+                    c_errno_ret(uc, errno_addr, -14)
+                } else {
+                    0
+                }
             }
         }
         HleBuiltin::Getenv => {
@@ -3242,7 +3478,7 @@ where
             if x1 == 0 {
                 0
             } else {
-                let len = (x2 as usize).min(16 * 1024 * 1024);
+                let len = (x2 as u32 as usize).min(16 * 1024 * 1024);
                 let mut buf = vec![0u8; len];
                 if len > 0 && uc.mem_read(x1, &mut buf).is_ok() {
                     zlib_crc32(x0 as u32, &buf) as u64
@@ -3358,60 +3594,193 @@ where
             vfs.uid as u64
         }
         HleBuiltin::Time => {
-            let sec = {
+            let (errno_addr, sec) = {
                 let (tramp, _, vfs) = get_state(uc.get_data_mut());
-                let s = vfs.current_clock_ns() / 1_000_000_000;
-                tramp.push_hle_event(crate::tracer::HleOpEvent {
+                let ns = vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns);
+                (tramp.errno_addr, ns / 1_000_000_000)
+            };
+            if x0 != 0 && uc.mem_write(x0, &(sec as i64).to_le_bytes()).is_err() {
+                c_errno_ret(uc, errno_addr, -14)
+            } else {
+                get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
                     kind: crate::tracer::ExtKind::HleSource,
                     subop_or_byte: 3, // time
                     aux_subop: 0,
                     dst: x0,
-                    src: s,
+                    src: sec,
                     len: if x0 != 0 { 8 } else { 0 },
                     caller_pc,
                 });
-                s
-            };
-            if x0 != 0 {
-                let _ = uc.mem_write(x0, &(sec as i64).to_le_bytes());
+                sec
             }
-            sec
         }
         HleBuiltin::ClockGettime => {
             // int clock_gettime(clockid_t clk_id, struct timespec *tp)
-            let ns = {
+            let clk_id = x0 as i32;
+            let (errno_addr, clk_valid) = {
                 let (tramp, _, vfs) = get_state(uc.get_data_mut());
-                let ns = vfs.current_clock_ns();
-                if x1 != 0 {
-                    tramp.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleSource,
-                        subop_or_byte: 6, // clock_gettime
-                        aux_subop: 0,
-                        dst: x1,
-                        src: ns / 1_000_000_000,
-                        len: 16,
-                        caller_pc,
-                    });
-                }
-                ns
+                (tramp.errno_addr, vfs.clock_resolution_ns(clk_id))
             };
-            if x1 != 0 {
+            match clk_valid {
+                Err(e) => c_errno_ret(uc, errno_addr, e),
+                Ok(_) if x1 == 0 => c_errno_ret(uc, errno_addr, -14),
+                Ok(_) => {
+                    let ns_res = get_state(uc.get_data_mut()).2.current_clock_ns_for_id(clk_id);
+                    match ns_res {
+                        Ok(ns) => {
+                            let sec = (ns / 1_000_000_000) as i64;
+                            let nsec = (ns % 1_000_000_000) as i64;
+                            let mut buf = [0u8; 16];
+                            buf[0..8].copy_from_slice(&sec.to_le_bytes());
+                            buf[8..16].copy_from_slice(&nsec.to_le_bytes());
+                            if uc.mem_write(x1, &buf).is_err() {
+                                c_errno_ret(uc, errno_addr, -14)
+                            } else {
+                                get_state(uc.get_data_mut()).0.push_hle_event(
+                                    crate::tracer::HleOpEvent {
+                                        kind: crate::tracer::ExtKind::HleSource,
+                                        subop_or_byte: 6, // clock_gettime
+                                        aux_subop: 0,
+                                        dst: x1,
+                                        src: ns / 1_000_000_000,
+                                        len: 16,
+                                        caller_pc,
+                                    },
+                                );
+                                0
+                            }
+                        }
+                        Err(e) => c_errno_ret(uc, errno_addr, e),
+                    }
+                }
+            }
+        }
+        HleBuiltin::ClockGetres => {
+            // int clock_getres(clockid_t clk_id, struct timespec *res)
+            let clk_id = x0 as i32;
+            let (errno_addr, res_ns) = {
+                let (tramp, _, vfs) = get_state(uc.get_data_mut());
+                (tramp.errno_addr, vfs.clock_resolution_ns(clk_id))
+            };
+            match res_ns {
+                Ok(ns) => {
+                    if x1 != 0 {
+                        let mut buf = [0u8; 16];
+                        buf[0..8].copy_from_slice(&0i64.to_le_bytes());
+                        buf[8..16].copy_from_slice(&(ns as i64).to_le_bytes());
+                        if uc.mem_write(x1, &buf).is_err() {
+                            c_errno_ret(uc, errno_addr, -14)
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => c_errno_ret(uc, errno_addr, e),
+            }
+        }
+        HleBuiltin::ClockNanosleep => {
+            // int clock_nanosleep(clockid_t clk_id, int flags, const struct timespec *req, struct timespec *rem)
+            // 注意 POSIX clock_nanosleep 直接返回正数错误码而非设置 errno；先按 Linux 顺序校验 clk_id 再读取 req
+            let clk_id = x0 as i32;
+            let flags = x1 as u32;
+            let req_addr = x2;
+            let rem_addr = x3;
+            let clk_check = get_state(uc.get_data_mut())
+                .2
+                .validate_clock_nanosleep_id(clk_id);
+            if let Err(e) = clk_check {
+                (-e) as u64
+            } else {
+                let mut ts = [0u8; 16];
+                if req_addr == 0 || uc.mem_read(req_addr, &mut ts).is_err() {
+                    14 // EFAULT
+                } else {
+                    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        22 // EINVAL
+                    } else {
+                        let req_ns = (sec as u64)
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(nsec as u64);
+                        let abs_time = (flags & 1) != 0;
+                        let res = get_state(uc.get_data_mut())
+                            .2
+                            .clock_nanosleep(clk_id, abs_time, req_ns);
+                        match res {
+                            Err(e) => (-e) as u64,
+                            Ok(()) => {
+                                if !abs_time && rem_addr != 0 && rem_addr != req_addr {
+                                    let _ = uc.mem_write(rem_addr, &[0u8; 16]);
+                                }
+                                0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        HleBuiltin::TimespecGet => {
+            // int timespec_get(struct timespec *ts, int base) — C11 TIME_UTC == 1
+            let base = x1 as i32;
+            if base != 1 || x0 == 0 {
+                0
+            } else {
+                let ns = {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns)
+                };
                 let sec = (ns / 1_000_000_000) as i64;
                 let nsec = (ns % 1_000_000_000) as i64;
                 let mut buf = [0u8; 16];
                 buf[0..8].copy_from_slice(&sec.to_le_bytes());
                 buf[8..16].copy_from_slice(&nsec.to_le_bytes());
-                let _ = uc.mem_write(x1, &buf);
+                if uc.mem_write(x0, &buf).is_err() {
+                    0
+                } else {
+                    get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
+                        kind: crate::tracer::ExtKind::HleSource,
+                        subop_or_byte: 6, // clock_gettime
+                        aux_subop: 0,
+                        dst: x0,
+                        src: ns / 1_000_000_000,
+                        len: 16,
+                        caller_pc,
+                    });
+                    base as u64
+                }
             }
-            0
         }
         HleBuiltin::Gettimeofday => {
             // int gettimeofday(struct timeval *tv, struct timezone *tz)
-            let ns = {
+            let (errno_addr, ns) = {
                 let (tramp, _, vfs) = get_state(uc.get_data_mut());
-                let ns = vfs.current_clock_ns();
+                (
+                    tramp.errno_addr,
+                    vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns),
+                )
+            };
+            let mut fault = false;
+            if x0 != 0 {
+                let sec = (ns / 1_000_000_000) as i64;
+                let usec = ((ns % 1_000_000_000) / 1_000) as i64;
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&sec.to_le_bytes());
+                buf[8..16].copy_from_slice(&usec.to_le_bytes());
+                if uc.mem_write(x0, &buf).is_err() {
+                    fault = true;
+                }
+            }
+            if !fault && x1 != 0 && uc.mem_write(x1, &[0u8; 8]).is_err() {
+                fault = true;
+            }
+            if fault {
+                c_errno_ret(uc, errno_addr, -14)
+            } else {
                 if x0 != 0 {
-                    tramp.push_hle_event(crate::tracer::HleOpEvent {
+                    get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
                         kind: crate::tracer::ExtKind::HleSource,
                         subop_or_byte: 5, // gettimeofday
                         aux_subop: 0,
@@ -3421,68 +3790,303 @@ where
                         caller_pc,
                     });
                 }
-                ns
-            };
-            if x0 != 0 {
-                let sec = (ns / 1_000_000_000) as i64;
-                let usec = ((ns % 1_000_000_000) / 1_000) as i64;
-                let mut buf = [0u8; 16];
-                buf[0..8].copy_from_slice(&sec.to_le_bytes());
-                buf[8..16].copy_from_slice(&usec.to_le_bytes());
-                let _ = uc.mem_write(x0, &buf);
+                0
             }
-            if x1 != 0 {
-                let _ = uc.mem_write(x1, &[0u8; 8]);
-            }
-            0
         }
         HleBuiltin::LocaltimeR => {
             // struct tm *localtime_r(const time_t *timep, struct tm *result)
             // Linux AArch64 struct tm (56 bytes): 9 x i32 + 4B pad + i64 tm_gmtoff + u64 tm_zone
-            if x1 != 0 {
-                let mut t_bytes = [0u8; 8];
-                let ts = if x0 != 0 && uc.mem_read(x0, &mut t_bytes).is_ok() {
-                    i64::from_le_bytes(t_bytes).max(0)
-                } else {
-                    1_700_000_000
-                };
-                let sec = (ts % 60) as i32;
-                let min = ((ts / 60) % 60) as i32;
-                let hour = ((ts / 3600) % 24) as i32;
-                let days = (ts / 86400) as i32;
-                let year = 70 + (days / 365);
-                let yday = days % 365;
-                let mon = (yday / 30).min(11);
-                let mday = (yday % 30) + 1;
-                let wday = (days + 4) % 7;
-                let mut tm = [0u8; 56];
-                tm[0..4].copy_from_slice(&sec.to_le_bytes());
-                tm[4..8].copy_from_slice(&min.to_le_bytes());
-                tm[8..12].copy_from_slice(&hour.to_le_bytes());
-                tm[12..16].copy_from_slice(&mday.to_le_bytes());
-                tm[16..20].copy_from_slice(&mon.to_le_bytes());
-                tm[20..24].copy_from_slice(&year.to_le_bytes());
-                tm[24..28].copy_from_slice(&wday.to_le_bytes());
-                tm[28..32].copy_from_slice(&yday.to_le_bytes());
-                let _ = uc.mem_write(x1, &tm);
+            let (errno_addr, tzname_var) = {
+                let (table, _, _) = get_state(uc.get_data_mut());
+                (
+                    table.errno_addr,
+                    table.data_symbols.get("tzname").map(|&(a, _)| a).unwrap_or(0),
+                )
+            };
+            let mut t_bytes = [0u8; 8];
+            if x0 == 0 || x1 == 0 || uc.mem_read(x0, &mut t_bytes).is_err() {
+                if errno_addr != 0 {
+                    let _ = uc.mem_write(errno_addr, &14i32.to_le_bytes()); // EFAULT
+                }
+                0
+            } else {
+                let ts = i64::from_le_bytes(t_bytes);
+                let days = ts.div_euclid(86_400);
+                let rem = ts.rem_euclid(86_400);
+                let hour = (rem / 3600) as i32;
+                let min = ((rem % 3600) / 60) as i32;
+                let sec = (rem % 60) as i32;
+                let wday = (days + 4).rem_euclid(7) as i32;
+                // Howard Hinnant Gregorian civil_from_days
+                let z = i128::from(days) + 719_468;
+                let era = z.div_euclid(146_097);
+                let doe = z.rem_euclid(146_097);
+                let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+                let mut y = yoe + era * 400;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let d = doy - (153 * mp + 2) / 5 + 1;
+                let m = if mp < 10 { mp + 3 } else { mp - 9 };
+                if m <= 2 {
+                    y += 1;
+                }
+                match i32::try_from(y - 1900) {
+                    Err(_) => {
+                        if errno_addr != 0 {
+                            let _ = uc.mem_write(errno_addr, &75i32.to_le_bytes()); // EOVERFLOW
+                        }
+                        0
+                    }
+                    Ok(tm_year) => {
+                        let is_leap = (y.rem_euclid(4) == 0 && y.rem_euclid(100) != 0)
+                            || y.rem_euclid(400) == 0;
+                        const MONTH_DAYS_BEFORE: [i32; 12] =
+                            [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+                        let yday = MONTH_DAYS_BEFORE[(m - 1) as usize]
+                            + (d as i32 - 1)
+                            + i32::from(is_leap && m > 2);
+                        let tm_mon = (m - 1) as i32;
+                        let tm_mday = d as i32;
+                        let utc_zone_ptr = if tzname_var != 0 {
+                            read_guest_u64(uc, tzname_var)
+                        } else {
+                            0
+                        };
+                        let mut tm = [0u8; 56];
+                        tm[0..4].copy_from_slice(&sec.to_le_bytes());
+                        tm[4..8].copy_from_slice(&min.to_le_bytes());
+                        tm[8..12].copy_from_slice(&hour.to_le_bytes());
+                        tm[12..16].copy_from_slice(&tm_mday.to_le_bytes());
+                        tm[16..20].copy_from_slice(&tm_mon.to_le_bytes());
+                        tm[20..24].copy_from_slice(&tm_year.to_le_bytes());
+                        tm[24..28].copy_from_slice(&wday.to_le_bytes());
+                        tm[28..32].copy_from_slice(&yday.to_le_bytes());
+                        tm[48..56].copy_from_slice(&utc_zone_ptr.to_le_bytes());
+                        if uc.mem_write(x1, &tm).is_err() {
+                            if errno_addr != 0 {
+                                let _ = uc.mem_write(errno_addr, &14i32.to_le_bytes()); // EFAULT
+                            }
+                            0
+                        } else {
+                            x1
+                        }
+                    }
+                }
             }
-            x1
         }
         HleBuiltin::Sleep => {
+            let secs = u64::from(x0 as u32);
             let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.mono_clock_ns = vfs
-                .mono_clock_ns
-                .saturating_add(x0.saturating_mul(1_000_000_000));
+            vfs.advance_clock_nanos(secs.saturating_mul(1_000_000_000));
             0
         }
         HleBuiltin::Usleep => {
+            let usecs = u64::from(x0 as u32);
             let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.mono_clock_ns = vfs.mono_clock_ns.saturating_add(x0.saturating_mul(1_000));
+            vfs.advance_clock_nanos(usecs.saturating_mul(1_000));
             0
+        }
+        HleBuiltin::Nanosleep => {
+            // int nanosleep(const struct timespec *req, struct timespec *rem)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let mut ts = [0u8; 16];
+            if x0 == 0 || uc.mem_read(x0, &mut ts).is_err() {
+                c_errno_ret(uc, errno_addr, -14)
+            } else {
+                let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    c_errno_ret(uc, errno_addr, -22)
+                } else {
+                    let delta_ns = (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64);
+                    {
+                        let (_, _, vfs) = get_state(uc.get_data_mut());
+                        vfs.advance_clock_nanos(delta_ns);
+                    }
+                    if x1 != 0 && x1 != x0 {
+                        let _ = uc.mem_write(x1, &[0u8; 16]);
+                    }
+                    0
+                }
+            }
         }
         HleBuiltin::Syscall => {
             // long syscall(long number, ...)
             match x0 {
+                101 => {
+                    // SYS_nanosleep(req=x1, rem=x2)
+                    let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                    let mut ts = [0u8; 16];
+                    if x1 == 0 || uc.mem_read(x1, &mut ts).is_err() {
+                        c_errno_ret(uc, errno_addr, -14)
+                    } else {
+                        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                            c_errno_ret(uc, errno_addr, -22)
+                        } else {
+                            let delta_ns = (sec as u64)
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(nsec as u64);
+                            get_state(uc.get_data_mut()).2.advance_clock_nanos(delta_ns);
+                            if x2 != 0 && x2 != x1 {
+                                let _ = uc.mem_write(x2, &[0u8; 16]);
+                            }
+                            0
+                        }
+                    }
+                }
+                113 => {
+                    // SYS_clock_gettime(clk_id=x1, tp=x2)
+                    let clk_id = x1 as i32;
+                    let (errno_addr, clk_valid) = {
+                        let (tramp, _, vfs) = get_state(uc.get_data_mut());
+                        (tramp.errno_addr, vfs.clock_resolution_ns(clk_id))
+                    };
+                    match clk_valid {
+                        Err(e) => c_errno_ret(uc, errno_addr, e),
+                        Ok(_) if x2 == 0 => c_errno_ret(uc, errno_addr, -14),
+                        Ok(_) => {
+                            let ns_res =
+                                get_state(uc.get_data_mut()).2.current_clock_ns_for_id(clk_id);
+                            match ns_res {
+                                Ok(ns) => {
+                                    let sec = (ns / 1_000_000_000) as i64;
+                                    let nsec = (ns % 1_000_000_000) as i64;
+                                    let mut buf = [0u8; 16];
+                                    buf[0..8].copy_from_slice(&sec.to_le_bytes());
+                                    buf[8..16].copy_from_slice(&nsec.to_le_bytes());
+                                    if uc.mem_write(x2, &buf).is_err() {
+                                        c_errno_ret(uc, errno_addr, -14)
+                                    } else {
+                                        get_state(uc.get_data_mut()).0.push_hle_event(
+                                            crate::tracer::HleOpEvent {
+                                                kind: crate::tracer::ExtKind::HleSource,
+                                                subop_or_byte: 6, // clock_gettime
+                                                aux_subop: 0,
+                                                dst: x2,
+                                                src: ns / 1_000_000_000,
+                                                len: 16,
+                                                caller_pc,
+                                            },
+                                        );
+                                        0
+                                    }
+                                }
+                                Err(e) => c_errno_ret(uc, errno_addr, e),
+                            }
+                        }
+                    }
+                }
+                114 => {
+                    // SYS_clock_getres(clk_id=x1, res=x2)
+                    let clk_id = x1 as i32;
+                    let (errno_addr, res_ns) = {
+                        let (tramp, _, vfs) = get_state(uc.get_data_mut());
+                        (tramp.errno_addr, vfs.clock_resolution_ns(clk_id))
+                    };
+                    match res_ns {
+                        Ok(ns) => {
+                            if x2 != 0 {
+                                let mut buf = [0u8; 16];
+                                buf[0..8].copy_from_slice(&0i64.to_le_bytes());
+                                buf[8..16].copy_from_slice(&(ns as i64).to_le_bytes());
+                                if uc.mem_write(x2, &buf).is_err() {
+                                    c_errno_ret(uc, errno_addr, -14)
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
+                        }
+                        Err(e) => c_errno_ret(uc, errno_addr, e),
+                    }
+                }
+                115 => {
+                    // SYS_clock_nanosleep(clk_id=x1, flags=x2, req=x3, rem=x4)
+                    let clk_id = x1 as i32;
+                    let flags = x2 as u32;
+                    let (errno_addr, clk_check) = {
+                        let (table, _, vfs) = get_state(uc.get_data_mut());
+                        (table.errno_addr, vfs.validate_clock_nanosleep_id(clk_id))
+                    };
+                    if let Err(e) = clk_check {
+                        c_errno_ret(uc, errno_addr, e)
+                    } else {
+                        let mut ts = [0u8; 16];
+                        if x3 == 0 || uc.mem_read(x3, &mut ts).is_err() {
+                            c_errno_ret(uc, errno_addr, -14)
+                        } else {
+                            let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                            let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                                c_errno_ret(uc, errno_addr, -22)
+                            } else {
+                                let req_ns = (sec as u64)
+                                    .saturating_mul(1_000_000_000)
+                                    .saturating_add(nsec as u64);
+                                let abs_time = (flags & 1) != 0;
+                                let res = get_state(uc.get_data_mut())
+                                    .2
+                                    .clock_nanosleep(clk_id, abs_time, req_ns);
+                                match res {
+                                    Err(e) => c_errno_ret(uc, errno_addr, e),
+                                    Ok(()) => {
+                                        if !abs_time && x4 != 0 && x4 != x3 {
+                                            let _ = uc.mem_write(x4, &[0u8; 16]);
+                                        }
+                                        0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                169 => {
+                    // SYS_gettimeofday(tv=x1, tz=x2)
+                    let (errno_addr, ns) = {
+                        let (tramp, _, vfs) = get_state(uc.get_data_mut());
+                        (
+                            tramp.errno_addr,
+                            vfs.current_clock_ns_for_id(0).unwrap_or(vfs.mono_clock_ns),
+                        )
+                    };
+                    let mut fault = false;
+                    if x1 != 0 {
+                        let sec = (ns / 1_000_000_000) as i64;
+                        let usec = ((ns % 1_000_000_000) / 1_000) as i64;
+                        let mut buf = [0u8; 16];
+                        buf[0..8].copy_from_slice(&sec.to_le_bytes());
+                        buf[8..16].copy_from_slice(&usec.to_le_bytes());
+                        if uc.mem_write(x1, &buf).is_err() {
+                            fault = true;
+                        }
+                    }
+                    if !fault && x2 != 0 && uc.mem_write(x2, &[0u8; 8]).is_err() {
+                        fault = true;
+                    }
+                    if fault {
+                        c_errno_ret(uc, errno_addr, -14)
+                    } else {
+                        if x1 != 0 {
+                            get_state(uc.get_data_mut()).0.push_hle_event(
+                                crate::tracer::HleOpEvent {
+                                    kind: crate::tracer::ExtKind::HleSource,
+                                    subop_or_byte: 5, // gettimeofday
+                                    aux_subop: 0,
+                                    dst: x1,
+                                    src: ns / 1_000_000_000,
+                                    len: 16,
+                                    caller_pc,
+                                },
+                            );
+                        }
+                        0
+                    }
+                }
                 48 | 439 => {
                     // SYS_faccessat(dirfd=x1, pathname=x2, mode=x3) / SYS_faccessat2(..., flags=x4)
                     let dirfd = x1 as i32;
@@ -3520,14 +4124,19 @@ where
                 }
                 179 => {
                     // SYS_sysinfo(info=x1)
-                    let (errno_addr, info_buf) = {
-                        let (table, _, vfs) = get_state(uc.get_data_mut());
-                        (table.errno_addr, crate::os::syscall::build_linux_sysinfo(vfs))
-                    };
-                    if x1 == 0 || uc.mem_write(x1, &info_buf).is_err() {
+                    let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                    if x1 == 0 {
                         c_errno_ret(uc, errno_addr, -14)
                     } else {
-                        0
+                        let info_buf = {
+                            let (_, _, vfs) = get_state(uc.get_data_mut());
+                            crate::os::syscall::build_linux_sysinfo(vfs)
+                        };
+                        if uc.mem_write(x1, &info_buf).is_err() {
+                            c_errno_ret(uc, errno_addr, -14)
+                        } else {
+                            0
+                        }
                     }
                 }
                 278 => {
@@ -5548,347 +6157,416 @@ where
             if x1 == 0 {
                 1
             } else {
-                let len = (x2 as usize).min(64 * 1024 * 1024);
+                let len = (x2 as u32 as usize).min(64 * 1024 * 1024);
                 let mut buf = vec![0u8; len];
                 if uc.mem_read(x1, &mut buf).is_ok() {
                     zlib_adler32(x0 as u32, &buf) as u64
                 } else {
-                    x0
+                    x0 as u32 as u64
                 }
             }
         }
         HleBuiltin::CompressBound => {
             // uLong compressBound(uLong sourceLen)
-            x0.wrapping_add(x0 >> 12)
-                .wrapping_add(x0 >> 14)
-                .wrapping_add(x0 >> 25)
-                .wrapping_add(13)
+            use crate::loader::stock_zlib as sz;
+            match usize::try_from(x0) {
+                Ok(len) => unsafe { sz::z_compressBound_z(len) as u64 },
+                Err(_) => u64::MAX,
+            }
         }
         b @ (HleBuiltin::Compress | HleBuiltin::Compress2) => {
             // int compress2(Bytef *dest, uLongf *destLen, const Bytef *source, uLong sourceLen, int level)
-            use std::io::Write;
+            use crate::loader::stock_zlib as sz;
             let level = if matches!(b, HleBuiltin::Compress2) {
-                let lv = x4 as i32;
-                if lv < 0 { 6 } else { (lv as u32).min(9) }
+                x4 as i32
             } else {
-                6
+                sz::Z_DEFAULT_COMPRESSION
             };
-            let dest_cap = read_guest_u64(uc, x1) as usize;
-            let src_len = (x3 as usize).min(64 * 1024 * 1024);
-            let mut src = vec![0u8; src_len];
-            if x0 == 0 || x1 == 0 || (src_len > 0 && uc.mem_read(x2, &mut src).is_err()) {
-                (-2i64) as u64 // Z_STREAM_ERROR
+            let mut dest_cap_bytes = [0u8; 8];
+            if x0 == 0 || x1 == 0 || uc.mem_read(x1, &mut dest_cap_bytes).is_err() {
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
-                let mut enc =
-                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
-                if enc.write_all(&src).is_ok() {
-                    if let Ok(out) = enc.finish() {
-                        if out.len() > dest_cap {
-                            (-5i64) as u64 // Z_BUF_ERROR
+                let dest_cap = u64::from_le_bytes(dest_cap_bytes) as usize;
+                let src_len = (x3 as usize).min(64 * 1024 * 1024);
+                let mut src = vec![0u8; src_len];
+                if src_len > 0 && (x2 == 0 || uc.mem_read(x2, &mut src).is_err()) {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                } else {
+                    let bound = unsafe { sz::z_compressBound_z(src.len()) };
+                    let work_cap = dest_cap.min(bound.max(64));
+                    let mut out = vec![0u8; work_cap];
+                    let mut dummy_out: u8 = 0;
+                    let out_ptr = if out.is_empty() {
+                        &mut dummy_out as *mut u8
+                    } else {
+                        out.as_mut_ptr()
+                    };
+                    let mut out_len = work_cap as std::ffi::c_ulong;
+                    let rc = unsafe {
+                        sz::z_compress2(
+                            out_ptr,
+                            &mut out_len,
+                            src.as_ptr(),
+                            src.len() as std::ffi::c_ulong,
+                            level,
+                        )
+                    };
+                    if rc == sz::Z_OK {
+                        let written = (sz::ulong_to_u64(out_len) as usize).min(out.len());
+                        if written > 0 && uc.mem_write(x0, &out[..written]).is_err() {
+                            (sz::Z_STREAM_ERROR as i64) as u64
                         } else {
-                            let _ = uc.mem_write(x0, &out);
-                            let _ = uc.mem_write(x1, &(out.len() as u64).to_le_bytes());
-                            0 // Z_OK
+                            let _ = uc.mem_write(x1, &(written as u64).to_le_bytes());
+                            0
                         }
                     } else {
-                        (-2i64) as u64
+                        (rc as i64) as u64
                     }
-                } else {
-                    (-2i64) as u64
                 }
             }
         }
-        HleBuiltin::Uncompress => {
+        b @ (HleBuiltin::Uncompress | HleBuiltin::Uncompress2) => {
             // int uncompress(Bytef *dest, uLongf *destLen, const Bytef *source, uLong sourceLen)
-            use std::io::Read;
-            let dest_cap = read_guest_u64(uc, x1) as usize;
-            let src_len = (x3 as usize).min(64 * 1024 * 1024);
-            let mut src = vec![0u8; src_len];
-            if x0 == 0 || x1 == 0 || (src_len > 0 && uc.mem_read(x2, &mut src).is_err()) {
-                (-2i64) as u64
+            // int uncompress2(Bytef *dest, uLongf *destLen, const Bytef *source, uLong *sourceLen)
+            use crate::loader::stock_zlib as sz;
+            let is_v2 = matches!(b, HleBuiltin::Uncompress2);
+            let mut dest_cap_bytes = [0u8; 8];
+            let mut src_len_bytes = [0u8; 8];
+            let ptrs_valid = x1 != 0
+                && uc.mem_read(x1, &mut dest_cap_bytes).is_ok()
+                && (!is_v2 || (x3 != 0 && uc.mem_read(x3, &mut src_len_bytes).is_ok()));
+            if !ptrs_valid {
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
-                let mut dec = flate2::read::ZlibDecoder::new(src.as_slice());
-                let mut out = Vec::new();
-                match dec.read_to_end(&mut out) {
-                    Ok(_) => {
-                        if out.len() > dest_cap {
-                            (-5i64) as u64 // Z_BUF_ERROR
+                let dest_cap = u64::from_le_bytes(dest_cap_bytes) as usize;
+                let src_len = if is_v2 {
+                    (u64::from_le_bytes(src_len_bytes) as usize).min(64 * 1024 * 1024)
+                } else {
+                    (x3 as usize).min(64 * 1024 * 1024)
+                };
+                if dest_cap > 0 && x0 == 0 {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                } else {
+                    let mut src = vec![0u8; src_len];
+                    if src_len > 0 && (x2 == 0 || uc.mem_read(x2, &mut src).is_err()) {
+                        (sz::Z_STREAM_ERROR as i64) as u64
+                    } else {
+                        let work_cap = dest_cap.min(64 * 1024 * 1024);
+                        let mut out = vec![0u8; work_cap];
+                        let mut dummy_out: u8 = 0;
+                        let out_ptr = if out.is_empty() {
+                            &mut dummy_out as *mut u8
                         } else {
-                            let _ = uc.mem_write(x0, &out);
-                            let _ = uc.mem_write(x1, &(out.len() as u64).to_le_bytes());
-                            0 // Z_OK
+                            out.as_mut_ptr()
+                        };
+                        let mut out_len = work_cap as std::ffi::c_ulong;
+                        let mut in_len = src.len() as std::ffi::c_ulong;
+                        let rc = unsafe {
+                            sz::z_uncompress2(out_ptr, &mut out_len, src.as_ptr(), &mut in_len)
+                        };
+                        let written = (sz::ulong_to_u64(out_len) as usize).min(out.len());
+                        if written > 0 && uc.mem_write(x0, &out[..written]).is_err() {
+                            (sz::Z_STREAM_ERROR as i64) as u64
+                        } else {
+                            let _ = uc.mem_write(x1, &(written as u64).to_le_bytes());
+                            if is_v2 {
+                                let _ =
+                                    uc.mem_write(x3, &sz::ulong_to_u64(in_len).to_le_bytes());
+                            }
+                            (rc as i64) as u64
                         }
                     }
-                    Err(_) => (-3i64) as u64, // Z_DATA_ERROR
                 }
             }
         }
         b @ (HleBuiltin::DeflateInit | HleBuiltin::DeflateInit2) => {
             // deflateInit_(strm, level, version, stream_size)
             // deflateInit2_(strm, level, method, windowBits, memLevel, strategy, version, stream_size)
+            use crate::loader::stock_zlib as sz;
             if x0 == 0 {
-                (-2i64) as u64
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
-                let lv_raw = x1 as i32;
-                let level = if lv_raw < 0 { 6 } else { (lv_raw as u32).min(9) };
-                let window_bits = if matches!(b, HleBuiltin::DeflateInit2) {
-                    x3 as i32
-                } else {
-                    15
-                };
-                let zlib_header = window_bits >= 0;
-                let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes()); // total_in
-                let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes()); // total_out
-                let _ = uc.mem_write(x0 + 0x30, &0u64.to_le_bytes()); // msg
-                let _ = uc.mem_write(x0 + 0x38, &x0.to_le_bytes()); // state
-                let (table, _, _) = get_state(uc.get_data_mut());
-                table.zlib_streams.insert(
-                    x0,
-                    ZlibStreamState::Deflate {
-                        compress: flate2::Compress::new(
-                            flate2::Compression::new(level),
-                            zlib_header,
-                        ),
-                        level,
-                        zlib_header,
-                    },
-                );
-                0
+                let level = x1 as i32;
+                let (method, window_bits, mem_level, strategy) =
+                    if matches!(b, HleBuiltin::DeflateInit2) {
+                        (x2 as i32, x3 as i32, x4 as i32, x5 as i32)
+                    } else {
+                        (sz::Z_DEFLATED, 15, 8, sz::Z_DEFAULT_STRATEGY)
+                    };
+                match ZlibStreamState::new_deflate(level, method, window_bits, mem_level, strategy)
+                {
+                    Ok(stream) => {
+                        let data_type = stream.raw.data_type;
+                        let adler = sz::ulong_to_u64(stream.raw.adler);
+                        let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes()); // total_in
+                        let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes()); // total_out
+                        let _ = uc.mem_write(x0 + 0x30, &0u64.to_le_bytes()); // msg
+                        let _ = uc.mem_write(x0 + 0x38, &x0.to_le_bytes()); // state
+                        let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes()); // data_type
+                        let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes()); // adler
+                        get_state(uc.get_data_mut()).0.zlib_streams.insert(x0, stream);
+                        0
+                    }
+                    Err(rc) => (rc as i64) as u64,
+                }
             }
         }
-        HleBuiltin::Deflate => {
-            // int deflate(z_streamp strm, int flush)
-            let next_in = read_guest_u64(uc, x0);
-            let mut a_in = [0u8; 4];
-            let avail_in = if uc.mem_read(x0 + 0x08, &mut a_in).is_ok() {
-                u32::from_le_bytes(a_in) as usize
+        b @ (HleBuiltin::Deflate | HleBuiltin::Inflate) => {
+            // int deflate(z_streamp strm, int flush) / int inflate(z_streamp strm, int flush)
+            use crate::loader::stock_zlib as sz;
+            let expect_deflate = matches!(b, HleBuiltin::Deflate);
+            if x0 == 0 {
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
-                0
-            };
-            let total_in = read_guest_u64(uc, x0 + 0x10);
-            let next_out = read_guest_u64(uc, x0 + 0x18);
-            let mut a_out = [0u8; 4];
-            let avail_out = if uc.mem_read(x0 + 0x20, &mut a_out).is_ok() {
-                u32::from_le_bytes(a_out) as usize
-            } else {
-                0
-            };
-            let total_out = read_guest_u64(uc, x0 + 0x28);
-            let mut in_buf = vec![0u8; avail_in.min(16 * 1024 * 1024)];
-            if !in_buf.is_empty() && next_in != 0 {
-                let _ = uc.mem_read(next_in, &mut in_buf);
-            }
-            let mut out_buf = vec![0u8; avail_out.min(16 * 1024 * 1024)];
-            let flush = match x1 as i32 {
-                1 => flate2::FlushCompress::Partial,
-                2 => flate2::FlushCompress::Sync,
-                3 => flate2::FlushCompress::Full,
-                4 => flate2::FlushCompress::Finish,
-                _ => flate2::FlushCompress::None,
-            };
-            let res = {
-                let (table, _, _) = get_state(uc.get_data_mut());
-                if let Some(ZlibStreamState::Deflate { compress, .. }) =
-                    table.zlib_streams.get_mut(&x0)
-                {
-                    let before_in = compress.total_in();
-                    let before_out = compress.total_out();
-                    match compress.compress(&in_buf, &mut out_buf, flush) {
-                        Ok(status) => {
-                            let consumed = (compress.total_in() - before_in) as usize;
-                            let produced = (compress.total_out() - before_out) as usize;
-                            let code = match status {
-                                flate2::Status::Ok => 0i64,
-                                flate2::Status::StreamEnd => 1i64,
-                                flate2::Status::BufError => -5i64,
-                            };
-                            Some((consumed, produced, code))
-                        }
-                        Err(_) => Some((0, 0, -2i64)),
-                    }
+                let mut cur_in = read_guest_u64(uc, x0);
+                let mut a_in = [0u8; 4];
+                let mut rem_in = if uc.mem_read(x0 + 0x08, &mut a_in).is_ok() {
+                    u32::from_le_bytes(a_in) as usize
                 } else {
-                    None
+                    0
+                };
+                let mut cur_out = read_guest_u64(uc, x0 + 0x18);
+                let mut a_out = [0u8; 4];
+                let mut rem_out = if uc.mem_read(x0 + 0x20, &mut a_out).is_ok() {
+                    u32::from_le_bytes(a_out) as usize
+                } else {
+                    0
+                };
+                let flush = x1 as i32;
+                if cur_out == 0
+                    || (rem_in > 0 && cur_in == 0)
+                    || (expect_deflate && !(sz::Z_NO_FLUSH..=sz::Z_BLOCK).contains(&flush))
+                {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                } else {
+                    const CHUNK_CAP: usize = 4 * 1024 * 1024;
+                    let mut last_meta: Option<(u64, u64, i32, u64)> = None;
+                    let mut in_buf: Vec<u8> = Vec::new();
+                    let mut out_buf: Vec<u8> = Vec::new();
+                    let last_rc = loop {
+                        let in_len = rem_in.min(CHUNK_CAP);
+                        let out_len = rem_out.min(CHUNK_CAP);
+                        in_buf.resize(in_len, 0);
+                        if in_len > 0 && uc.mem_read(cur_in, &mut in_buf).is_err() {
+                            break sz::Z_STREAM_ERROR;
+                        }
+                        out_buf.resize(out_len, 0);
+                        let step_flush = if expect_deflate {
+                            if in_len < rem_in {
+                                sz::Z_NO_FLUSH
+                            } else {
+                                flush
+                            }
+                        } else if flush == sz::Z_FINISH && (in_len < rem_in || out_len < rem_out) {
+                            sz::Z_NO_FLUSH
+                        } else {
+                            flush
+                        };
+                        let step_res = {
+                            let (table, _, _) = get_state(uc.get_data_mut());
+                            match table.zlib_streams.get_mut(&x0) {
+                                Some(stream) if stream.is_deflate == expect_deflate => {
+                                    Some(stream.step(&in_buf, &mut out_buf, step_flush))
+                                }
+                                _ => None,
+                            }
+                        };
+                        let Some((consumed, produced, rc, total_in, total_out, data_type, adler)) =
+                            step_res
+                        else {
+                            last_meta = None;
+                            break sz::Z_STREAM_ERROR;
+                        };
+                        if produced > 0 && uc.mem_write(cur_out, &out_buf[..produced]).is_err() {
+                            break sz::Z_STREAM_ERROR;
+                        }
+                        let had_more_in = in_len < rem_in;
+                        let had_more_out = out_len < rem_out;
+                        cur_in = cur_in.wrapping_add(consumed as u64);
+                        rem_in = rem_in.saturating_sub(consumed);
+                        cur_out = cur_out.wrapping_add(produced as u64);
+                        rem_out = rem_out.saturating_sub(produced);
+                        last_meta = Some((total_in, total_out, data_type, adler));
+                        let finalize_rc = |code: i32| {
+                            if !expect_deflate && flush == sz::Z_FINISH && code == sz::Z_OK {
+                                sz::Z_BUF_ERROR
+                            } else {
+                                code
+                            }
+                        };
+                        if rc != sz::Z_OK || rem_out == 0 {
+                            break finalize_rc(rc);
+                        }
+                        if !expect_deflate
+                            && ((flush == sz::Z_BLOCK && (data_type & 128) != 0)
+                                || (flush == sz::Z_TREES && (data_type & (128 | 256)) != 0))
+                        {
+                            break sz::Z_OK;
+                        }
+                        if had_more_in || (produced == out_len && had_more_out) {
+                            if consumed == 0 && produced == 0 {
+                                break finalize_rc(rc);
+                            }
+                            continue;
+                        }
+                        break finalize_rc(rc);
+                    };
+                    if let Some((total_in, total_out, data_type, adler)) = last_meta {
+                        let _ = uc.mem_write(x0, &cur_in.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x08, &(rem_in as u32).to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x10, &total_in.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x18, &cur_out.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x20, &(rem_out as u32).to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x28, &total_out.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes());
+                    }
+                    (last_rc as i64) as u64
                 }
-            };
-            if let Some((consumed, produced, code)) = res {
-                if produced > 0 && next_out != 0 {
-                    let _ = uc.mem_write(next_out, &out_buf[..produced]);
-                }
-                let _ = uc.mem_write(x0, &(next_in + consumed as u64).to_le_bytes());
-                let _ = uc.mem_write(
-                    x0 + 0x08,
-                    &(avail_in.saturating_sub(consumed) as u32).to_le_bytes(),
-                );
-                let _ = uc.mem_write(x0 + 0x10, &(total_in + consumed as u64).to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x18, &(next_out + produced as u64).to_le_bytes());
-                let _ = uc.mem_write(
-                    x0 + 0x20,
-                    &(avail_out.saturating_sub(produced) as u32).to_le_bytes(),
-                );
-                let _ = uc.mem_write(x0 + 0x28, &(total_out + produced as u64).to_le_bytes());
-                code as u64
-            } else {
-                (-2i64) as u64
             }
         }
         HleBuiltin::DeflateEnd => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            table.zlib_streams.remove(&x0);
-            0
+            use crate::loader::stock_zlib as sz;
+            if x0 == 0 {
+                (sz::Z_STREAM_ERROR as i64) as u64
+            } else {
+                let removed = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    if table.zlib_streams.get(&x0).is_some_and(|s| s.is_deflate) {
+                        table.zlib_streams.remove(&x0)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(stream) = removed {
+                    let rc = stream.end();
+                    let _ = uc.mem_write(x0 + 0x38, &0u64.to_le_bytes());
+                    (rc as i64) as u64
+                } else {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                }
+            }
         }
         HleBuiltin::DeflateReset => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            if let Some(ZlibStreamState::Deflate {
-                compress,
-                level,
-                zlib_header,
-            }) = table.zlib_streams.get_mut(&x0)
-            {
-                *compress = flate2::Compress::new(flate2::Compression::new(*level), *zlib_header);
-                let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes());
-                0
+            use crate::loader::stock_zlib as sz;
+            if x0 == 0 {
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
-                (-2i64) as u64
+                let res = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    match table.zlib_streams.get_mut(&x0) {
+                        Some(stream) if stream.is_deflate => Some(stream.reset()),
+                        _ => None,
+                    }
+                };
+                if let Some((rc, data_type, adler)) = res {
+                    if rc == sz::Z_OK {
+                        let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x30, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes());
+                    }
+                    (rc as i64) as u64
+                } else {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                }
+            }
+        }
+        HleBuiltin::DeflateBound => {
+            // uLong deflateBound(z_streamp strm, uLong sourceLen)
+            use crate::loader::stock_zlib as sz;
+            let (table, _, _) = get_state(uc.get_data_mut());
+            if let Some(stream) = table.zlib_streams.get_mut(&x0) {
+                stream.deflate_bound(x1)
+            } else {
+                match usize::try_from(x1) {
+                    Ok(len) => unsafe { sz::z_deflateBound_z(std::ptr::null_mut(), len) as u64 },
+                    Err(_) => u64::MAX,
+                }
             }
         }
         b @ (HleBuiltin::InflateInit | HleBuiltin::InflateInit2) => {
             // inflateInit_(strm, version, stream_size)
             // inflateInit2_(strm, windowBits, version, stream_size)
+            use crate::loader::stock_zlib as sz;
             if x0 == 0 {
-                (-2i64) as u64
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
                 let window_bits = if matches!(b, HleBuiltin::InflateInit2) {
                     x1 as i32
                 } else {
                     15
                 };
-                let zlib_header = window_bits > 0 && window_bits <= 15;
-                let gzip_header_pending = window_bits >= 16;
-                let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x30, &0u64.to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x38, &x0.to_le_bytes());
-                let (table, _, _) = get_state(uc.get_data_mut());
-                table.zlib_streams.insert(
-                    x0,
-                    ZlibStreamState::Inflate {
-                        decompress: flate2::Decompress::new(zlib_header),
-                        window_bits,
-                        gzip_header_pending,
-                    },
-                );
-                0
-            }
-        }
-        HleBuiltin::Inflate => {
-            // int inflate(z_streamp strm, int flush)
-            let next_in = read_guest_u64(uc, x0);
-            let mut a_in = [0u8; 4];
-            let avail_in = if uc.mem_read(x0 + 0x08, &mut a_in).is_ok() {
-                u32::from_le_bytes(a_in) as usize
-            } else {
-                0
-            };
-            let total_in = read_guest_u64(uc, x0 + 0x10);
-            let next_out = read_guest_u64(uc, x0 + 0x18);
-            let mut a_out = [0u8; 4];
-            let avail_out = if uc.mem_read(x0 + 0x20, &mut a_out).is_ok() {
-                u32::from_le_bytes(a_out) as usize
-            } else {
-                0
-            };
-            let total_out = read_guest_u64(uc, x0 + 0x28);
-            let mut in_buf = vec![0u8; avail_in.min(16 * 1024 * 1024)];
-            if !in_buf.is_empty() && next_in != 0 {
-                let _ = uc.mem_read(next_in, &mut in_buf);
-            }
-            let mut out_buf = vec![0u8; avail_out.min(16 * 1024 * 1024)];
-            let flush = match x1 as i32 {
-                2 => flate2::FlushDecompress::Sync,
-                4 => flate2::FlushDecompress::Finish,
-                _ => flate2::FlushDecompress::None,
-            };
-            let res = {
-                let (table, _, _) = get_state(uc.get_data_mut());
-                if let Some(ZlibStreamState::Inflate {
-                    decompress,
-                    window_bits,
-                    gzip_header_pending,
-                }) = table.zlib_streams.get_mut(&x0)
-                {
-                    let mut header_skip = 0usize;
-                    if *gzip_header_pending && !in_buf.is_empty() {
-                        *gzip_header_pending = false;
-                        if in_buf.len() >= 2 && in_buf[0] == 0x1F && in_buf[1] == 0x8B {
-                            header_skip = parse_gzip_header_len(&in_buf);
-                            *decompress = flate2::Decompress::new(false);
-                        } else if *window_bits >= 32 {
-                            *decompress = flate2::Decompress::new(true);
-                        }
+                match ZlibStreamState::new_inflate(window_bits) {
+                    Ok(stream) => {
+                        let data_type = stream.raw.data_type;
+                        let adler = sz::ulong_to_u64(stream.raw.adler);
+                        let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x30, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x38, &x0.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes());
+                        get_state(uc.get_data_mut()).0.zlib_streams.insert(x0, stream);
+                        0
                     }
-                    let slice = &in_buf[header_skip.min(in_buf.len())..];
-                    let before_in = decompress.total_in();
-                    let before_out = decompress.total_out();
-                    match decompress.decompress(slice, &mut out_buf, flush) {
-                        Ok(status) => {
-                            let consumed = header_skip + (decompress.total_in() - before_in) as usize;
-                            let produced = (decompress.total_out() - before_out) as usize;
-                            let code = match status {
-                                flate2::Status::Ok => 0i64,
-                                flate2::Status::StreamEnd => 1i64,
-                                flate2::Status::BufError => -5i64,
-                            };
-                            Some((consumed, produced, code))
-                        }
-                        Err(_) => Some((header_skip, 0, -3i64)),
-                    }
-                } else {
-                    None
+                    Err(rc) => (rc as i64) as u64,
                 }
-            };
-            if let Some((consumed, produced, code)) = res {
-                if produced > 0 && next_out != 0 {
-                    let _ = uc.mem_write(next_out, &out_buf[..produced]);
-                }
-                let _ = uc.mem_write(x0, &(next_in + consumed as u64).to_le_bytes());
-                let _ = uc.mem_write(
-                    x0 + 0x08,
-                    &(avail_in.saturating_sub(consumed) as u32).to_le_bytes(),
-                );
-                let _ = uc.mem_write(x0 + 0x10, &(total_in + consumed as u64).to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x18, &(next_out + produced as u64).to_le_bytes());
-                let _ = uc.mem_write(
-                    x0 + 0x20,
-                    &(avail_out.saturating_sub(produced) as u32).to_le_bytes(),
-                );
-                let _ = uc.mem_write(x0 + 0x28, &(total_out + produced as u64).to_le_bytes());
-                code as u64
-            } else {
-                (-2i64) as u64
             }
         }
         HleBuiltin::InflateEnd => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            table.zlib_streams.remove(&x0);
-            0
-        }
-        HleBuiltin::InflateReset => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            if let Some(ZlibStreamState::Inflate {
-                decompress,
-                window_bits,
-                gzip_header_pending,
-            }) = table.zlib_streams.get_mut(&x0)
-            {
-                let zlib_header = *window_bits > 0 && *window_bits <= 15;
-                *decompress = flate2::Decompress::new(zlib_header);
-                *gzip_header_pending = *window_bits >= 16;
-                let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes());
-                let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes());
-                0
+            use crate::loader::stock_zlib as sz;
+            if x0 == 0 {
+                (sz::Z_STREAM_ERROR as i64) as u64
             } else {
-                (-2i64) as u64
+                let removed = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    if table.zlib_streams.get(&x0).is_some_and(|s| !s.is_deflate) {
+                        table.zlib_streams.remove(&x0)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(stream) = removed {
+                    let rc = stream.end();
+                    let _ = uc.mem_write(x0 + 0x38, &0u64.to_le_bytes());
+                    (rc as i64) as u64
+                } else {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                }
+            }
+        }
+        b @ (HleBuiltin::InflateReset | HleBuiltin::InflateReset2) => {
+            use crate::loader::stock_zlib as sz;
+            if x0 == 0 {
+                (sz::Z_STREAM_ERROR as i64) as u64
+            } else {
+                let res = {
+                    let (table, _, _) = get_state(uc.get_data_mut());
+                    match table.zlib_streams.get_mut(&x0) {
+                        Some(stream) if !stream.is_deflate => {
+                            if matches!(b, HleBuiltin::InflateReset2) {
+                                Some(stream.reset_inflate2(x1 as i32))
+                            } else {
+                                Some(stream.reset())
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some((rc, data_type, adler)) = res {
+                    if rc == sz::Z_OK {
+                        let _ = uc.mem_write(x0 + 0x10, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x28, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x30, &0u64.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x58, &data_type.to_le_bytes());
+                        let _ = uc.mem_write(x0 + 0x60, &adler.to_le_bytes());
+                    }
+                    (rc as i64) as u64
+                } else {
+                    (sz::Z_STREAM_ERROR as i64) as u64
+                }
             }
         }
         // ---- 轻量 libEGL / libGLESv2 桩（关联 DeviceProfile 输出设备匹配 GPU 指纹） ----
@@ -6240,45 +6918,6 @@ fn zlib_adler32(adler: u32, data: &[u8]) -> u32 {
         s2 = (s2 + s1) % MOD_ADLER;
     }
     (s2 << 16) | s1
-}
-
-/// 解析 RFC 1952 gzip 头部字节长度（用于 `inflateInit2_(strm, 16+15)` 流式解压）
-fn parse_gzip_header_len(buf: &[u8]) -> usize {
-    if buf.len() < 10 || buf[0] != 0x1F || buf[1] != 0x8B {
-        return 0;
-    }
-    let flg = buf[3];
-    let mut pos = 10;
-    // FEXTRA
-    if (flg & 0x04) != 0 && pos + 2 <= buf.len() {
-        let xlen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-        pos = (pos + 2 + xlen).min(buf.len());
-    }
-    // FNAME
-    if (flg & 0x08) != 0 {
-        while pos < buf.len() {
-            let b = buf[pos];
-            pos += 1;
-            if b == 0 {
-                break;
-            }
-        }
-    }
-    // FCOMMENT
-    if (flg & 0x10) != 0 {
-        while pos < buf.len() {
-            let b = buf[pos];
-            pos += 1;
-            if b == 0 {
-                break;
-            }
-        }
-    }
-    // FHCRC
-    if (flg & 0x02) != 0 && pos + 2 <= buf.len() {
-        pos += 2;
-    }
-    pos
 }
 
 #[cfg(test)]

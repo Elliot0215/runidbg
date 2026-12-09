@@ -75,6 +75,23 @@ interface EmuOptions {
   heapSize?: number;
   device?: DevicePresetName | DeviceProfileConfig;
   realClock?: boolean;
+  useRealClock?: boolean;
+  /** 初始虚拟时间戳（Unix 纳秒，支持 `bigint` / 十进制字符串 / 安全整数，无浮点精度损失） */
+  timeNs?: bigint | number | string;
+  timeNanos?: bigint | number | string;
+  /** 初始虚拟时间戳（Unix 毫秒） */
+  timeMs?: bigint | number | string;
+  timeMillis?: bigint | number | string;
+  /** 初始虚拟时间戳（Unix 秒） */
+  timeSecs?: number;
+  /** 确定性虚拟时钟每次读取步进纳秒（默认 `1_000_000`；设为 `0` 可精确冻结时间到纳秒） */
+  clockStepNs?: bigint | number | string;
+  clockStepNanos?: bigint | number | string;
+  /** 虚拟开机时间戳（Unix 纳秒） */
+  bootTimeNs?: bigint | number | string;
+  bootNs?: bigint | number | string;
+  /** `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移 */
+  realtimeOffsetNs?: bigint | number | string;
   net?: boolean | NetOptions;
   /**
    * 冻结 guest 堆布局（等同于 CLI `runidbg-cli run --freeze-layout`）：
@@ -560,12 +577,52 @@ interface NetNamespace {
   onRecv(callback: ((pkt: PacketHookEvent) => Uint8Array | string | void) | null): void;
 }
 
+interface VfsTimeInfo {
+  unixNs: bigint;
+  realtimeNs: bigint;
+  unixSecs: number;
+  subsecNanos: number;
+  clockStepNs: bigint;
+  bootNs: bigint;
+  uptimeNs: bigint;
+  realtimeOffsetNs: bigint;
+  useRealClock: boolean;
+}
+
 interface VfsNamespace {
   setProperty(key: string, value: string): void;
   writeFile(guestPath: string, data: string | Uint8Array): void;
   readFile(guestPath: string): Uint8Array | null;
   mountOverlay(guestDir: string, hostDir: string): void;
-  setTime(unixSecs: number): void;
+  /** 设置虚拟时间（Unix 秒，或 `{ sec, nsec }` 精确结构），同时关闭 `useRealClock` */
+  setTime(unixSecs: number | { sec: number | bigint | string; nsec?: number | bigint | string }): void;
+  /** 精确设置虚拟时间戳（Unix 纳秒，`bigint` / 十进制字符串 / 安全整数，零精度损失） */
+  setTimeNanos(unixNs: bigint | number | string): void;
+  setTimeNs(unixNs: bigint | number | string): void;
+  /** 设置虚拟时间戳（Unix 毫秒） */
+  setTimeMillis(unixMs: bigint | number | string): void;
+  setTimeMs(unixMs: bigint | number | string): void;
+  /** 按 `(secs, nanos)` 精确设置虚拟时间（`nanos` 范围 `0..=999_999_999`） */
+  setTimeSpec(secs: bigint | number | string, nanos?: bigint | number | string): void;
+  /** 非破坏性读取当前虚拟/真实时间戳（Unix 纳秒 `bigint`） */
+  getTimeNanos(): bigint;
+  getTimeNs(): bigint;
+  /** 非破坏性读取当前时间戳（Unix 秒） */
+  getTime(): number;
+  /** 读取完整虚拟时钟快照（当前时间、步进、虚拟开机时间、运行时间、偏移量与模式） */
+  timeInfo(): VfsTimeInfo;
+  /** 将虚拟时钟向前推进精确 `deltaNs` 纳秒，返回推进后的当前时间戳（`bigint` 纳秒） */
+  advanceTimeNanos(deltaNs: bigint | number | string): bigint;
+  advanceTimeNs(deltaNs: bigint | number | string): bigint;
+  /** 设置确定性虚拟时钟每次读取的纳秒步进（`0` = 冻结精确纳秒，`1` = 每读 +1ns，默认 `1_000_000`） */
+  setClockStepNanos(stepNs: bigint | number | string): void;
+  setClockStepNs(stepNs: bigint | number | string): void;
+  /** 单独设置虚拟开机时间戳（Unix 纳秒） */
+  setBootTimeNanos(bootNs: bigint | number | string): void;
+  setBootTimeNs(bootNs: bigint | number | string): void;
+  /** 设置 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移 */
+  setRealtimeOffsetNanos(offsetNs: bigint | number | string): void;
+  setRealtimeOffsetNs(offsetNs: bigint | number | string): void;
   useRealClock(enabled?: boolean): void;
   setDevice(presetOrConfig: DevicePresetName | DeviceProfileConfig): void;
   deviceProfile(): Required<Omit<DeviceProfileConfig, "preset">>;
@@ -766,6 +823,23 @@ interface LoadTapeOptions {
   searchPaths?: string[];
   device?: DevicePresetName | DeviceProfileConfig;
   realClock?: boolean;
+  useRealClock?: boolean;
+  /** 初始虚拟时间戳（Unix 纳秒，支持 `bigint` / 十进制字符串 / 安全整数，无浮点精度损失） */
+  timeNs?: bigint | number | string;
+  timeNanos?: bigint | number | string;
+  /** 初始虚拟时间戳（Unix 毫秒） */
+  timeMs?: bigint | number | string;
+  timeMillis?: bigint | number | string;
+  /** 初始虚拟时间戳（Unix 秒） */
+  timeSecs?: number;
+  /** 确定性虚拟时钟每次读取步进纳秒（默认 `1_000_000`；设为 `0` 可精确冻结时间到纳秒） */
+  clockStepNs?: bigint | number | string;
+  clockStepNanos?: bigint | number | string;
+  /** 虚拟开机时间戳（Unix 纳秒） */
+  bootTimeNs?: bigint | number | string;
+  bootNs?: bigint | number | string;
+  /** `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移 */
+  realtimeOffsetNs?: bigint | number | string;
   net?: boolean | NetOptions;
   /** 可选覆盖磁带恢复后的 `freezeLayout` 状态 */
   freezeLayout?: boolean;

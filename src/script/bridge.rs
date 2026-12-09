@@ -278,8 +278,14 @@ fn js_addr_to_u64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Resul
     }
     if let Some(s) = v.as_string().and_then(|js| js.to_string().ok()) {
         let t = s.trim();
-        let parsed = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-            u64::from_str_radix(hex, 16).ok()
+        let parsed = if t.starts_with('+') {
+            None
+        } else if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            if hex.starts_with('+') {
+                None
+            } else {
+                u64::from_str_radix(hex, 16).ok()
+            }
         } else {
             t.parse::<u64>().ok()
         };
@@ -289,6 +295,69 @@ fn js_addr_to_u64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Resul
         return Err(throw_err(ctx, format!("无效的地址字符串: {s}")));
     }
     Err(throw_err(ctx, "地址必须为非负整数、BigInt 或 0x 十六进制字符串"))
+}
+
+fn js_val_to_i64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Result<i64> {
+    if v.as_big_int().is_some() {
+        let str_fn = ctx
+            .globals()
+            .get::<_, Function>("String")
+            .map_err(|_| throw_err(ctx, "无法解析 BigInt"))?;
+        let s: String = str_fn
+            .call((v.clone(),))
+            .map_err(|_| throw_err(ctx, "无法序列化 BigInt"))?;
+        return s
+            .parse::<i64>()
+            .map_err(|_| throw_err(ctx, "BigInt 数值超出 i64 范围"));
+    }
+    if let Some(i) = v.as_int() {
+        return Ok(i64::from(i));
+    }
+    if let Some(n) = v.as_number() {
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(throw_err(ctx, "数值必须为整数"));
+        }
+        if n.abs() > 9_007_199_254_740_991.0 {
+            return Err(throw_err(
+                ctx,
+                "数值超过 JS Number 安全整数上限 (±(2^53 - 1))，请改用 BigInt 或字符串",
+            ));
+        }
+        return Ok(n as i64);
+    }
+    if let Some(s) = v.as_string().and_then(|js| js.to_string().ok()) {
+        let t = s.trim();
+        let parsed = if let Some(rest) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+            if rest.starts_with('+') || rest.starts_with('-') {
+                None
+            } else {
+                i128::from_str_radix(rest, 16)
+                    .ok()
+                    .and_then(|mag| mag.checked_neg())
+                    .and_then(|val| i64::try_from(val).ok())
+            }
+        } else if let Some(rest) = t
+            .strip_prefix("+0x")
+            .or_else(|| t.strip_prefix("+0X"))
+            .or_else(|| t.strip_prefix("0x"))
+            .or_else(|| t.strip_prefix("0X"))
+        {
+            if rest.starts_with('+') || rest.starts_with('-') {
+                None
+            } else {
+                i128::from_str_radix(rest, 16)
+                    .ok()
+                    .and_then(|val| i64::try_from(val).ok())
+            }
+        } else {
+            t.parse::<i64>().ok()
+        };
+        if let Some(val) = parsed {
+            return Ok(val);
+        }
+        return Err(throw_err(ctx, format!("无效的有符号整数字符串: {s}")));
+    }
+    Err(throw_err(ctx, "数值必须为整数、BigInt 或十进制/0x十六进制字符串"))
 }
 
 fn require_nonneg_int(ctx: &Ctx<'_>, v: f64, name: &str) -> rquickjs::Result<u64> {
@@ -3218,16 +3287,254 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, unix_secs: f64| -> rquickjs::Result<()> {
                     let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
+                        throw_err(
+                            &ctx,
+                            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
+                        )
+                    })?;
                     let entry = h
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    entry.emu.vfs_mut().set_clock_secs(unix_secs.max(0.0) as u64);
+                    if !unix_secs.is_finite() || unix_secs < 0.0 {
+                        return Err(throw_err(&ctx, "unixSecs 必须为非负有限数"));
+                    }
+                    let max_whole_secs = u64::MAX / 1_000_000_000;
+                    let whole_f = unix_secs.trunc();
+                    if whole_f > max_whole_secs as f64 {
+                        return Err(throw_err(&ctx, "unixSecs 超出 64 位纳秒时间戳上限"));
+                    }
+                    let mut whole_secs = whole_f as u64;
+                    let mut rounded_ns = (unix_secs.fract() * 1_000_000_000.0).round() as u64;
+                    if rounded_ns >= 1_000_000_000 {
+                        whole_secs = whole_secs
+                            .checked_add(1)
+                            .ok_or_else(|| throw_err(&ctx, "unixSecs 进位后超出 u64 上限"))?;
+                        rounded_ns -= 1_000_000_000;
+                    }
+                    let total_ns = whole_secs
+                        .checked_mul(1_000_000_000)
+                        .and_then(|s| s.checked_add(rounded_ns))
+                        .ok_or_else(|| throw_err(&ctx, "unixSecs 转换为纳秒后超出 u64 上限"))?;
+                    entry.emu.vfs_mut().set_clock_nanos(total_ns);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetTimeNanos",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, unix_ns: Value<'js>| -> rquickjs::Result<()> {
+                    let ns = js_addr_to_u64_strict(&ctx, &unix_ns)?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.vfs_mut().set_clock_nanos(ns);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetTimeMillis",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, unix_ms: Value<'js>| -> rquickjs::Result<()> {
+                    let ms = js_addr_to_u64_strict(&ctx, &unix_ms)?;
+                    let ns = ms
+                        .checked_mul(1_000_000)
+                        .ok_or_else(|| throw_err(&ctx, "unixMs 转换为纳秒后超出 u64 上限"))?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.vfs_mut().set_clock_nanos(ns);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetTimeSpec",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, secs: Value<'js>, nanos: Value<'js>| -> rquickjs::Result<()> {
+                    let sec = js_addr_to_u64_strict(&ctx, &secs)?;
+                    let nsec = js_addr_to_u64_strict(&ctx, &nanos)?;
+                    if nsec >= 1_000_000_000 {
+                        return Err(throw_err(&ctx, "nanos 必须在 [0, 999_999_999] 范围内"));
+                    }
+                    let ns = sec
+                        .checked_mul(1_000_000_000)
+                        .and_then(|s| s.checked_add(nsec))
+                        .ok_or_else(|| throw_err(&ctx, "timespec (secs, nanos) 转换为纳秒后超出 u64 上限"))?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.vfs_mut().set_clock_nanos(ns);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsGetTimeNanos",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<BigInt<'js>> {
+                    let h = host.try_borrow().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let ns = entry.emu.vfs().clock_nanos();
+                    BigInt::from_u64(ctx.clone(), ns)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsGetTimeInfo",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Object<'js>> {
+                    let h = host.try_borrow().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let vfs = entry.emu.vfs();
+                    let (now_ns, realtime_ns, uptime_ns) = vfs.clock_snapshot();
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("unixNs", BigInt::from_u64(ctx.clone(), now_ns)?)?;
+                    obj.set("realtimeNs", BigInt::from_u64(ctx.clone(), realtime_ns)?)?;
+                    obj.set("unixSecs", (now_ns / 1_000_000_000) as f64)?;
+                    obj.set("subsecNanos", (now_ns % 1_000_000_000) as u32)?;
+                    obj.set("clockStepNs", BigInt::from_u64(ctx.clone(), vfs.clock_step_nanos())?)?;
+                    obj.set("bootNs", BigInt::from_u64(ctx.clone(), vfs.boot_clock_ns)?)?;
+                    obj.set("uptimeNs", BigInt::from_u64(ctx.clone(), uptime_ns)?)?;
+                    obj.set("realtimeOffsetNs", BigInt::from_i64(ctx.clone(), vfs.realtime_offset_ns)?)?;
+                    obj.set("useRealClock", vfs.use_real_clock)?;
+                    Ok(obj)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsAdvanceTimeNanos",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, delta_ns: Value<'js>| -> rquickjs::Result<BigInt<'js>> {
+                    let delta = js_addr_to_u64_strict(&ctx, &delta_ns)?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let now = entry.emu.vfs_mut().advance_clock_nanos(delta);
+                    BigInt::from_u64(ctx.clone(), now)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetClockStepNanos",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, step_ns: Value<'js>| -> rquickjs::Result<()> {
+                    let step = js_addr_to_u64_strict(&ctx, &step_ns)?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.vfs_mut().set_clock_step_nanos(step);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetBootTimeNanos",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, boot_ns: Value<'js>| -> rquickjs::Result<()> {
+                    let ns = js_addr_to_u64_strict(&ctx, &boot_ns)?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.vfs_mut().set_boot_clock_nanos(ns);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetRealtimeOffsetNanos",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, offset_ns: Value<'js>| -> rquickjs::Result<()> {
+                    let off = js_val_to_i64_strict(&ctx, &offset_ns)?;
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.vfs_mut().set_realtime_offset_nanos(off);
                     Ok(())
                 },
             )?,

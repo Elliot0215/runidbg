@@ -153,29 +153,41 @@ impl McpServer {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                crate::script::gui_bridge::notify_tool_start(name, &args, &self.base_dir);
                 match self.dispatch_tool(name, &args) {
-                    Ok(payload) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                            }],
-                            "isError": false
-                        }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{
-                                "type": "text",
-                                "text": format!("Tool `{name}` failed: {err}")
-                            }],
-                            "isError": true
-                        }
-                    }),
+                    Ok(payload) => {
+                        crate::script::gui_bridge::notify_tool_result(
+                            name,
+                            &args,
+                            &payload,
+                            &self.base_dir,
+                        );
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                                }],
+                                "isError": false
+                            }
+                        })
+                    }
+                    Err(err) => {
+                        crate::script::gui_bridge::notify_tool_error(name, &err.to_string());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": format!("Tool `{name}` failed: {err}")
+                                }],
+                                "isError": true
+                            }
+                        })
+                    }
                 }
             }
             _ => json!({
@@ -196,11 +208,12 @@ impl McpServer {
     fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
         match name {
             "emu_create" => {
-                let opts_json = serde_json::to_string(args)?;
+                let norm = normalize_emu_time_opts(args)?;
+                let opts_str_lit = serde_json::to_string(&serde_json::to_string(&norm)?)?;
                 let code = format!(
                     "(() => {{ \
                         const id = __mcp.nextEmuId++; \
-                        __mcp.emus[id] = Emu.create({opts_json}); \
+                        __mcp.emus[id] = Emu.create(JSON.parse({opts_str_lit})); \
                         return {{ emuId: id }}; \
                     }})()"
                 );
@@ -488,7 +501,7 @@ impl McpServer {
                 }))
             }
             "trace_calltree" => {
-                let idx_path_str = req_str(args, "idxPath")?;
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
                 let mut base_addr = args
                     .get("base")
                     .map(|v| parse_addr_val(Some(v)))
@@ -497,7 +510,7 @@ impl McpServer {
                 let max_depth = args.get("maxDepth").and_then(Value::as_u64).unwrap_or(4) as usize;
                 let min_insns = args.get("minInsns").and_then(Value::as_u64).unwrap_or(1000) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-                let reader = TraceReader::open(Path::new(idx_path_str), None)?;
+                let reader = TraceReader::open(&idx_path, None)?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
@@ -537,15 +550,23 @@ impl McpServer {
                 }))
             }
             "trace_crypto_scan" => {
-                let idx_path_str = req_str(args, "idxPath")?;
-                let idx_path = Path::new(idx_path_str);
-                let ext_path = resolve_ext_path(idx_path, args.get("extPath").and_then(Value::as_str));
+                let idx_path = self.resolve_mcp_path(req_str(args, "idxPath")?)?;
+                let explicit_ext = match args
+                    .get("extPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(self.resolve_mcp_path(raw)?),
+                    None => None,
+                };
+                let ext_path = explicit_ext.or_else(|| crate::tracer::resolve_sibling_ext_path(&idx_path));
                 let mut base_addr = args
                     .get("base")
                     .map(|v| parse_addr_val(Some(v)))
                     .transpose()?
                     .unwrap_or(0);
-                let reader = TraceReader::open(idx_path, ext_path.as_deref())?;
+                let reader = TraceReader::open(&idx_path, ext_path.as_deref())?;
                 if base_addr == 0 {
                     base_addr = reader.archive_base_addr().unwrap_or(0);
                 }
@@ -839,11 +860,12 @@ impl McpServer {
             }
             "emu_load_tape" => {
                 let path_json = serde_json::to_string(req_str(args, "path")?)?;
-                let opts_json = serde_json::to_string(args)?;
+                let norm = normalize_emu_time_opts(args)?;
+                let opts_str_lit = serde_json::to_string(&serde_json::to_string(&norm)?)?;
                 let code = format!(
                     "(() => {{ \
                         const id = __mcp.nextEmuId++; \
-                        const e = Emu.loadTape({path_json}, {opts_json}); \
+                        const e = Emu.loadTape({path_json}, JSON.parse({opts_str_lit})); \
                         __mcp.emus[id] = e; \
                         const mods = e.modules().map((m) => {{ \
                             const mid = __mcp.nextModId++; \
@@ -2013,6 +2035,246 @@ impl McpServer {
                     "patched": patched,
                 }))
             }
+            "emu_set_time" => {
+                let obj = args
+                    .as_object()
+                    .ok_or_else(|| anyhow!("emu_set_time 参数必须为 JSON 对象"))?;
+                const ALLOWED_KEYS: &[&str] = &[
+                    "emuId",
+                    "unixNs",
+                    "unixMs",
+                    "unixSecs",
+                    "sec",
+                    "nsec",
+                    "advanceNs",
+                    "clockStepNs",
+                    "bootNs",
+                    "bootTimeNs",
+                    "realtimeOffsetNs",
+                    "useRealClock",
+                ];
+                for key in obj.keys() {
+                    if !ALLOWED_KEYS.contains(&key.as_str()) {
+                        return Err(anyhow!("emu_set_time 包含未识别的参数 `{key}`"));
+                    }
+                }
+                let emu_id = req_u64(args, "emuId")?;
+                let has_unix_ns = args.get("unixNs").is_some_and(|v| !v.is_null());
+                let has_unix_ms = args.get("unixMs").is_some_and(|v| !v.is_null());
+                let has_sec = args.get("sec").is_some_and(|v| !v.is_null());
+                let has_nsec = args.get("nsec").is_some_and(|v| !v.is_null());
+                let has_unix_secs = args.get("unixSecs").is_some_and(|v| !v.is_null());
+                let has_advance = args.get("advanceNs").is_some_and(|v| !v.is_null());
+                let has_boot_ns = args.get("bootNs").is_some_and(|v| !v.is_null());
+                let has_boot_time_ns = args.get("bootTimeNs").is_some_and(|v| !v.is_null());
+                if has_boot_ns && has_boot_time_ns {
+                    return Err(anyhow!("参数 `bootNs` 与 `bootTimeNs` 互斥，单次调用只能指定一项"));
+                }
+                let primary_count = usize::from(has_unix_ns)
+                    + usize::from(has_unix_ms)
+                    + usize::from(has_sec)
+                    + usize::from(has_unix_secs);
+                if primary_count > 1 {
+                    return Err(anyhow!(
+                        "参数 unixNs/unixMs/sec/unixSecs 互斥，单次调用只能指定一项"
+                    ));
+                }
+                if has_nsec && !has_sec {
+                    return Err(anyhow!("参数 `nsec` 必须与 `sec` 一起提供"));
+                }
+                let use_real_opt = opt_bool_strict(args, "useRealClock")?;
+                if use_real_opt == Some(true) && (primary_count > 0 || has_advance) {
+                    return Err(anyhow!(
+                        "useRealClock: true 不能与 unixNs/unixMs/sec/unixSecs/advanceNs 同时指定"
+                    ));
+                }
+
+                // 在生成任何 JS 之前在 Rust 侧完成全部数值解析与 u64 纳秒溢出检查，确保报错时零部分状态污染
+                let primary_ns: Option<u64> = if let Some(v) =
+                    args.get("unixNs").filter(|v| !v.is_null())
+                {
+                    Some(parse_u64_dec_or_hex(v, "unixNs")?)
+                } else if let Some(v) = args.get("unixMs").filter(|v| !v.is_null()) {
+                    let ms = parse_u64_dec_or_hex(v, "unixMs")?;
+                    Some(
+                        ms.checked_mul(1_000_000)
+                            .ok_or_else(|| anyhow!("参数 `unixMs` 转换为纳秒后超出 u64 上限"))?,
+                    )
+                } else if let Some(v) = args.get("sec").filter(|v| !v.is_null()) {
+                    let sec = parse_u64_dec_or_hex(v, "sec")?;
+                    let nsec = if let Some(nv) = args.get("nsec").filter(|v| !v.is_null()) {
+                        let parsed = parse_u64_dec_or_hex(nv, "nsec")?;
+                        if parsed >= 1_000_000_000 {
+                            return Err(anyhow!(
+                                "参数 `nsec` 超出合法范围 [0, 999999999]，实际收到 {parsed}"
+                            ));
+                        }
+                        parsed
+                    } else {
+                        0
+                    };
+                    Some(
+                        sec.checked_mul(1_000_000_000)
+                            .and_then(|s| s.checked_add(nsec))
+                            .ok_or_else(|| anyhow!("参数 `(sec, nsec)` 转换为纳秒后超出 u64 上限"))?,
+                    )
+                } else if let Some(v) = args.get("unixSecs").filter(|v| !v.is_null()) {
+                    let secs = v
+                        .as_f64()
+                        .ok_or_else(|| anyhow!("参数 `unixSecs` 必须为非负数字"))?;
+                    if !secs.is_finite()
+                        || secs < 0.0
+                        || secs.trunc() > (u64::MAX / 1_000_000_000) as f64
+                    {
+                        return Err(anyhow!(
+                            "参数 `unixSecs` 必须为非负有限数字且不超过 64 位纳秒时间戳上限"
+                        ));
+                    }
+                    let mut whole_secs = secs.trunc() as u64;
+                    let mut rounded_ns = (secs.fract() * 1_000_000_000.0).round() as u64;
+                    if rounded_ns >= 1_000_000_000 {
+                        whole_secs = whole_secs
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow!("参数 `unixSecs` 进位后超出 u64 上限"))?;
+                        rounded_ns -= 1_000_000_000;
+                    }
+                    Some(
+                        whole_secs
+                            .checked_mul(1_000_000_000)
+                            .and_then(|s| s.checked_add(rounded_ns))
+                            .ok_or_else(|| anyhow!("参数 `unixSecs` 转换为纳秒后超出 u64 上限"))?,
+                    )
+                } else {
+                    None
+                };
+                let step_opt = args
+                    .get("clockStepNs")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_u64_dec_or_hex(v, "clockStepNs"))
+                    .transpose()?;
+                let rt_off_opt = args
+                    .get("realtimeOffsetNs")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_i64_dec(v, "realtimeOffsetNs"))
+                    .transpose()?;
+                let boot_opt = if let Some(v) = args.get("bootNs").filter(|v| !v.is_null()) {
+                    Some(parse_u64_dec_or_hex(v, "bootNs")?)
+                } else if let Some(v) = args.get("bootTimeNs").filter(|v| !v.is_null()) {
+                    Some(parse_u64_dec_or_hex(v, "bootTimeNs")?)
+                } else {
+                    None
+                };
+                let advance_opt = args
+                    .get("advanceNs")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_u64_dec_or_hex(v, "advanceNs"))
+                    .transpose()?;
+
+                let mut stmts: Vec<String> = Vec::new();
+                if let Some(real) = use_real_opt {
+                    stmts.push(format!(
+                        "e.vfs.useRealClock({});",
+                        if real { "true" } else { "false" }
+                    ));
+                }
+                if let Some(ns) = primary_ns {
+                    stmts.push(format!("e.vfs.setTimeNanos('{ns}');"));
+                }
+                if let Some(step) = step_opt {
+                    stmts.push(format!("e.vfs.setClockStepNanos('{step}');"));
+                }
+                if let Some(off) = rt_off_opt {
+                    stmts.push(format!("e.vfs.setRealtimeOffsetNanos('{off}');"));
+                }
+                if let Some(boot) = boot_opt {
+                    stmts.push(format!("e.vfs.setBootTimeNanos('{boot}');"));
+                }
+                if let Some(delta) = advance_opt {
+                    stmts.push(format!("e.vfs.advanceTimeNanos('{delta}');"));
+                }
+                let body = stmts.join(" ");
+                let code = format!(
+                    "(() => {{ \
+                        const e = __mcp.emus[{emu_id}]; \
+                        if (!e) throw new Error('unknown emuId: {emu_id}'); \
+                        {body} \
+                        const info = e.vfs.timeInfo(); \
+                        return {{ \
+                            unixNs: info.unixNs.toString(), \
+                            realtimeNs: info.realtimeNs.toString(), \
+                            unixSecs: info.unixSecs, \
+                            subsecNanos: info.subsecNanos, \
+                            clockStepNs: info.clockStepNs.toString(), \
+                            bootNs: info.bootNs.toString(), \
+                            uptimeNs: info.uptimeNs.toString(), \
+                            realtimeOffsetNs: info.realtimeOffsetNs.toString(), \
+                            useRealClock: info.useRealClock \
+                        }}; \
+                    }})()"
+                );
+                self.eval_js_value(&code)
+            }
+            "emu_get_time" => {
+                let emu_id = req_u64(args, "emuId")?;
+                let code = format!(
+                    "(() => {{ \
+                        const e = __mcp.emus[{emu_id}]; \
+                        if (!e) throw new Error('unknown emuId: {emu_id}'); \
+                        const info = e.vfs.timeInfo(); \
+                        return {{ \
+                            unixNs: info.unixNs.toString(), \
+                            realtimeNs: info.realtimeNs.toString(), \
+                            unixSecs: info.unixSecs, \
+                            subsecNanos: info.subsecNanos, \
+                            clockStepNs: info.clockStepNs.toString(), \
+                            bootNs: info.bootNs.toString(), \
+                            uptimeNs: info.uptimeNs.toString(), \
+                            realtimeOffsetNs: info.realtimeOffsetNs.toString(), \
+                            useRealClock: info.useRealClock \
+                        }}; \
+                    }})()"
+                );
+                self.eval_js_value(&code)
+            }
+            "gui_get_context" => Ok(crate::script::gui_bridge::query_context()),
+            "gui_annotate" => {
+                let trace_path = match opt_str_strict(args, "idxPath")?
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => Some(self.resolve_mcp_path(raw)?.to_string_lossy().into_owned()),
+                    None => None,
+                };
+                let idx = opt_u64_range(args, "idx", 0, i64::MAX as u64)?;
+                let note = opt_str_strict(args, "note")?;
+                if let Some(n) = note {
+                    if n.len() > 1024 {
+                        return Err(anyhow!("gui_annotate 参数 note 长度超出上限 (1024 字节)"));
+                    }
+                }
+                let mem_addr = args
+                    .get("memAddr")
+                    .filter(|v| !v.is_null())
+                    .map(|v| parse_addr_val(Some(v)))
+                    .transpose()?;
+                let mem_len = opt_u64_range(args, "memLen", 1, 4096)?;
+                let focus = opt_bool_strict(args, "focus")?.unwrap_or(true);
+                let delivered = crate::script::gui_bridge::notify_annotate(
+                    trace_path.clone(),
+                    idx,
+                    note,
+                    mem_addr,
+                    mem_len,
+                    focus,
+                );
+                Ok(json!({
+                    "delivered": delivered,
+                    "tracePath": trace_path,
+                    "idx": idx,
+                    "note": note,
+                    "memAddrHex": mem_addr.map(|a| format!("0x{a:016x}")),
+                }))
+            }
             _ => Err(anyhow!("未知的 MCP 工具: {name}")),
         }
     }
@@ -2023,6 +2285,98 @@ fn resolve_ext_path(idx_path: &Path, explicit: Option<&str>) -> Option<PathBuf> 
         return Some(PathBuf::from(p));
     }
     crate::tracer::resolve_sibling_ext_path(idx_path)
+}
+
+fn normalize_emu_time_opts(args: &Value) -> Result<Value> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| anyhow!("参数必须为 JSON 对象"))?;
+    let mut norm = obj.clone();
+    for key in [
+        "timeNs",
+        "timeNanos",
+        "timeMs",
+        "timeMillis",
+        "clockStepNs",
+        "clockStepNanos",
+        "bootTimeNs",
+        "bootNs",
+    ] {
+        if let Some(v) = norm.get(key).filter(|v| !v.is_null()) {
+            let parsed = parse_u64_dec_or_hex(v, key)?;
+            norm.insert(key.to_string(), Value::String(parsed.to_string()));
+        }
+    }
+    if let Some(v) = norm.get("realtimeOffsetNs").filter(|v| !v.is_null()) {
+        let parsed = parse_i64_dec(v, "realtimeOffsetNs")?;
+        norm.insert(
+            "realtimeOffsetNs".to_string(),
+            Value::String(parsed.to_string()),
+        );
+    }
+    Ok(Value::Object(norm))
+}
+
+fn parse_u64_dec_or_hex(v: &Value, key: &str) -> Result<u64> {
+    if let Some(n) = v.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        let parsed = if t.starts_with('+') {
+            None
+        } else if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            if hex.starts_with('+') {
+                None
+            } else {
+                u64::from_str_radix(hex, 16).ok()
+            }
+        } else {
+            t.parse::<u64>().ok()
+        };
+        if let Some(n) = parsed {
+            return Ok(n);
+        }
+    }
+    Err(anyhow!("参数 `{key}` 必须为无符号 64 位整数或十进制/0x十六进制字符串"))
+}
+
+fn parse_i64_dec(v: &Value, key: &str) -> Result<i64> {
+    if let Some(n) = v.as_i64() {
+        return Ok(n);
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        let parsed = if let Some(rest) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+            if rest.starts_with('+') || rest.starts_with('-') {
+                None
+            } else {
+                i128::from_str_radix(rest, 16)
+                    .ok()
+                    .and_then(|mag| mag.checked_neg())
+                    .and_then(|val| i64::try_from(val).ok())
+            }
+        } else if let Some(rest) = t
+            .strip_prefix("+0x")
+            .or_else(|| t.strip_prefix("+0X"))
+            .or_else(|| t.strip_prefix("0x"))
+            .or_else(|| t.strip_prefix("0X"))
+        {
+            if rest.starts_with('+') || rest.starts_with('-') {
+                None
+            } else {
+                i128::from_str_radix(rest, 16)
+                    .ok()
+                    .and_then(|val| i64::try_from(val).ok())
+            }
+        } else {
+            t.parse::<i64>().ok()
+        };
+        if let Some(n) = parsed {
+            return Ok(n);
+        }
+    }
+    Err(anyhow!("参数 `{key}` 必须为有符号 64 位整数或十进制/0x十六进制字符串"))
 }
 
 fn opt_u64_strict(args: &Value, key: &str) -> Result<Option<u64>> {
@@ -2119,7 +2473,16 @@ fn tool_definitions() -> Value {
                     "packageName": { "type": "string", "description": "Android package name (default: com.example.app)" },
                     "searchPaths": { "type": "array", "items": { "type": "string" }, "description": "Sysroot / .so search directories" },
                     "hleAccel": { "type": "boolean", "description": "Enable Rust HLE libc acceleration (default: true)" },
-                    "freezeLayout": { "type": "boolean", "description": "Isolate host emu.mem.alloc() into [host-scratch] so guest malloc heap addresses stay deterministic across runs" }
+                    "freezeLayout": { "type": "boolean", "description": "Isolate host emu.mem.alloc() into [host-scratch] so guest malloc heap addresses stay deterministic across runs" },
+                    "timeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp in exact nanoseconds (decimal string or 64-bit integer)" },
+                    "timeMs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp in milliseconds" },
+                    "timeSecs": { "type": "number", "description": "Optional initial virtual Unix timestamp in seconds" },
+                    "clockStepNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional deterministic clock increment in nanoseconds per guest read (0 = frozen exact ns, 1 = +1ns, default 1000000 = 1ms)" },
+                    "bootTimeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional virtual boot timestamp in nanoseconds" },
+                    "bootNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Alias of bootTimeNs" },
+                    "realtimeOffsetNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional signed nanosecond offset for CLOCK_REALTIME relative to monotonic clock" },
+                    "realClock": { "type": "boolean", "description": "Use host real-time nanosecond clock instead of deterministic virtual clock" },
+                    "useRealClock": { "type": "boolean", "description": "Alias of realClock" }
                 }
             }
         },
@@ -2411,7 +2774,9 @@ fn tool_definitions() -> Value {
                     "append": { "type": "boolean", "description": "If true, append an incremental 4KB dirty-page delta checkpoint to an existing tape" }
                 }
             }
-        },
+        }
+    ]);
+    let extra_tape = json!([
         {
             "name": "emu_load_tape",
             "description": "Load a .rtape checkpoint into a new emulator instance (supports cross-backend relay, e.g. Dynarmic/Hyper/KVM tape -> Unicorn for tracing/hooks). Returns {emuId, backend, checkpoint, modules}.",
@@ -2431,6 +2796,14 @@ fn tool_definitions() -> Value {
                     "searchPaths": { "type": "array", "items": { "type": "string" }, "description": "Optional additional library search paths" },
                     "device": { "type": "string", "description": "Optional device profile preset override" },
                     "realClock": { "type": "boolean", "description": "Optional real-clock override" },
+                    "useRealClock": { "type": "boolean", "description": "Alias of realClock" },
+                    "timeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp override in nanoseconds" },
+                    "timeMs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional initial virtual Unix timestamp override in milliseconds" },
+                    "timeSecs": { "type": "number", "description": "Optional initial virtual Unix timestamp override in seconds" },
+                    "clockStepNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional deterministic clock step override in nanoseconds" },
+                    "bootTimeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional virtual boot timestamp override in nanoseconds" },
+                    "bootNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Alias of bootTimeNs" },
+                    "realtimeOffsetNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Optional signed CLOCK_REALTIME offset override in nanoseconds" },
                     "net": { "type": ["boolean", "object"], "description": "Optional network policy override" },
                     "freezeLayout": { "type": "boolean", "description": "Optional freezeLayout override (isolate host emu.mem.alloc() into [host-scratch])" }
                 }
@@ -2758,7 +3131,71 @@ fn tool_definitions() -> Value {
             }
         }
     ]);
+    let extra_clock_gui = json!([
+        {
+            "name": "emu_set_time",
+            "description": "Configure nanosecond-precision virtual clock on an emulator instance (set exact unixNs/unixMs/unixSecs/sec+nsec, advance by advanceNs, control per-read clockStepNs including 0 for frozen exact ns, set bootNs/realtimeOffsetNs, or toggle useRealClock).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["emuId"],
+                "properties": {
+                    "emuId": { "type": "integer" },
+                    "unixNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Exact Unix timestamp in nanoseconds (decimal string or integer; disables useRealClock)" },
+                    "unixMs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Unix timestamp in milliseconds (string or integer; disables useRealClock)" },
+                    "unixSecs": { "type": "number", "description": "Unix timestamp in seconds (disables useRealClock)" },
+                    "sec": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Exact timespec tv_sec (paired with nsec)" },
+                    "nsec": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Exact timespec tv_nsec (0..999999999)" },
+                    "advanceNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Fast-forward virtual clock by exact delta nanoseconds (string or integer)" },
+                    "clockStepNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Deterministic increment per guest clock read in nanoseconds (0 = frozen, 1 = +1ns, default 1000000)" },
+                    "bootNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Virtual boot timestamp in nanoseconds (controls sysinfo uptime & SystemClock.elapsedRealtimeNanos)" },
+                    "bootTimeNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Alias of bootNs" },
+                    "realtimeOffsetNs": { "anyOf": [{"type": "string"}, {"type": "integer"}], "description": "Signed nanosecond offset for CLOCK_REALTIME relative to monotonic clock" },
+                    "useRealClock": { "type": "boolean", "description": "Toggle host real-time nanosecond clock" }
+                }
+            }
+        },
+        {
+            "name": "emu_get_time",
+            "description": "Non-destructively read the current nanosecond clock state of an emulator instance (unixNs, realtimeNs, unixSecs, subsecNanos, clockStepNs, bootNs, uptimeNs, realtimeOffsetNs, useRealClock).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["emuId"],
+                "properties": {
+                    "emuId": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "gui_get_context",
+            "description": "Read the active user selection from the running macOS RunidbgInspector GUI (active trace path, selected instruction #idx/PC, memory hex byte selection, attached ELFs, and bookmarks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "gui_annotate",
+            "description": "Push a live highlight, bookmark note, focus jump (#idx), or memory Hex view directly to the running macOS RunidbgInspector GUI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "idxPath": { "type": "string", "description": "Optional trace .rtrace/.idx path to open or target" },
+                    "idx": { "type": "integer", "minimum": 0, "description": "Instruction index #idx to focus and optionally bookmark" },
+                    "note": { "type": "string", "description": "Bookmark/HUD annotation note shown to the user" },
+                    "memAddr": { "description": "Optional memory address (hex or int) to display in Memory Hex" },
+                    "memLen": { "type": "integer", "minimum": 1, "maximum": 4096, "description": "Optional byte length for Memory Hex" },
+                    "focus": { "type": "boolean", "description": "Whether to scroll/focus the GUI playhead to idx (default true)" }
+                }
+            }
+        }
+    ]);
+    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_tape.as_array()) {
+        arr.extend(more.iter().cloned());
+    }
     if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra.as_array()) {
+        arr.extend(more.iter().cloned());
+    }
+    if let (Some(arr), Some(more)) = (tools.as_array_mut(), extra_clock_gui.as_array()) {
         arr.extend(more.iter().cloned());
     }
     tools

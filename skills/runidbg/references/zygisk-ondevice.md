@@ -1,4 +1,4 @@
-# On-Device Android Tracing with `runidbg-zygisk` & Frida (v0.6.2)
+# On-Device Android Tracing with `runidbg-zygisk` & Frida (v0.6.3)
 
 Use `runidbg-zygisk` when a target `.so` depends heavily on live Android components (`libsscronet.so`, Binder/TEE/Keystore, live ART objects, or kernel signal stacks like `SIGRTMAX` + `siglongjmp`) that are expensive to stub offline.
 
@@ -152,7 +152,7 @@ When Zygisk is unavailable (or you want zero-reboot iteration), build or downloa
 ./scripts/build-zygisk.sh --agent --with-qbdi
 
 # Push to app sandbox (auto chown/chmod/chcon apk_data_file) and spawn via Frida
-./scripts/zygisk-trace.sh agent dist/librunidbg_agent-v0.6.2.so com.example.target ./local_config.json -- -l my_hook.js
+./scripts/zygisk-trace.sh agent dist/librunidbg_agent-v0.6.3.so com.example.target ./local_config.json -- -l my_hook.js
 
 # Pull and triage captured .rtrace files identically to Zygisk mode
 ./scripts/zygisk-trace.sh triage com.example.target ./traces_out

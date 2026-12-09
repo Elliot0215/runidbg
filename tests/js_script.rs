@@ -1162,15 +1162,17 @@ fn js_builtin_jdk_and_android_models() {
         const midDateInit = emu.call(fnGetMethodID, envPtr, clsDate, ws("<init>"), ws("()V"));
         const midGetTime = emu.call(fnGetMethodID, envPtr, clsDate, ws("getTime"), ws("()J"));
         const dateObj = emu.call(fnNewObject, envPtr, clsDate, midDateInit);
-        if (emu.call(fnCallLong, envPtr, dateObj, midGetTime) !== 1700000000000) {
-            throw new Error("Date.getTime mismatch");
+        const dateMs = emu.call(fnCallLong, envPtr, dateObj, midGetTime);
+        if (dateMs < 1700000000000) {
+            throw new Error("Date.getTime mismatch: " + dateMs);
         }
 
         const clsSys = emu.call(fnFindClass, envPtr, ws("java/lang/System"));
         const midCurMs = emu.call(fnGetStaticMid, envPtr, clsSys, ws("currentTimeMillis"), ws("()J"));
         const midGetProp = emu.call(fnGetStaticMid, envPtr, clsSys, ws("getProperty"), ws("(Ljava/lang/String;)Ljava/lang/String;"));
-        if (emu.call(fnCallStaticLong, envPtr, clsSys, midCurMs) !== 1700000000000) {
-            throw new Error("System.currentTimeMillis mismatch");
+        const sysMs = emu.call(fnCallStaticLong, envPtr, clsSys, midCurMs);
+        if (sysMs < dateMs) {
+            throw new Error("System.currentTimeMillis mismatch: " + sysMs + " < " + dateMs);
         }
         const archRef = emu.call(fnCallStaticObj, envPtr, clsSys, midGetProp, emu.jni.newString("os.arch"));
         if (emu.jni.getString(archRef) !== "aarch64") {

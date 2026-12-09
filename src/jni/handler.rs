@@ -1,6 +1,52 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::jni::types::{FieldDesc, JObject, JObjectRef, JValue, MethodDesc, ObjectTable};
+
+const DEFAULT_JNI_CLOCK_NS: u64 = 1_700_000_000_000_000_000;
+const DEFAULT_JNI_UPTIME_NS: u64 = 125_000_000_000;
+
+thread_local! {
+    /// 供内置 JNI 时钟方法（`System.nanoTime` / `System.currentTimeMillis` / `SystemClock.*` / `Date`）读取当前仿真器纳秒时钟
+    /// 元组语义：`(mono_ns, realtime_ns, uptime_ns)`
+    static JNI_CLOCK_SNAPSHOT: Cell<(u64, u64, u64)> = const {
+        Cell::new((DEFAULT_JNI_CLOCK_NS, DEFAULT_JNI_CLOCK_NS, DEFAULT_JNI_UPTIME_NS))
+    };
+}
+
+/// 在单次 JNI 槽位分发期间绑定当前仿真器的 `(mono_ns, realtime_ns, uptime_ns)` 快照（RAII 退出自动恢复，零别名风险）
+pub(crate) fn with_jni_clock_snapshot<R>(
+    mono_ns: u64,
+    realtime_ns: u64,
+    uptime_ns: u64,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard((u64, u64, u64));
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            JNI_CLOCK_SNAPSHOT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = JNI_CLOCK_SNAPSHOT.with(|c| {
+        let old = c.get();
+        c.set((mono_ns, realtime_ns, uptime_ns));
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+fn jni_clock_mono_ns() -> u64 {
+    JNI_CLOCK_SNAPSHOT.with(|c| c.get().0)
+}
+
+fn jni_clock_realtime_ns() -> u64 {
+    JNI_CLOCK_SNAPSHOT.with(|c| c.get().1)
+}
+
+fn jni_clock_uptime_ns() -> u64 {
+    JNI_CLOCK_SNAPSHOT.with(|c| c.get().2)
+}
 
 /// 传递给 `JniHandler` 的上下文，提供对象表与基础环境信息
 pub struct JniContext<'a> {
@@ -1349,10 +1395,17 @@ pub fn try_default_call_long_method(
         (Some(JObject::Custom { class_name, fields }), "getTime")
             if class_name == "java/util/Date" =>
         {
-            Some(match fields.get("time") {
+            let ms = match fields.get("time") {
                 Some(JValue::Long(ms)) => *ms,
-                _ => 1_700_000_000_000,
-            })
+                _ => {
+                    let now_ms = (jni_clock_realtime_ns() / 1_000_000) as i64;
+                    if let Some(JObject::Custom { fields, .. }) = ctx.objects.get_mut(obj) {
+                        fields.insert("time".to_string(), JValue::Long(now_ms));
+                    }
+                    now_ms
+                }
+            };
+            Some(ms)
         }
         (Some(JObject::Custom { class_name, .. }), "nextLong")
             if class_name == "java/util/Random" =>
@@ -1394,14 +1447,14 @@ pub fn try_default_call_static_long_method(
     _args: &[JValue],
 ) -> Option<i64> {
     match (class_name, method.name.as_str()) {
-        ("java/lang/System", "currentTimeMillis") => Some(1_700_000_000_000),
-        ("java/lang/System", "nanoTime") => Some(1_700_000_000_000_000_000),
+        ("java/lang/System", "currentTimeMillis") => Some((jni_clock_realtime_ns() / 1_000_000) as i64),
+        ("java/lang/System", "nanoTime") => Some(jni_clock_mono_ns() as i64),
         ("android/os/Process", "getStartElapsedRealtime") => Some(120_000),
         ("android/os/Process", "getStartUptimeMillis") => Some(120_000),
         ("android/os/Process", "getElapsedCpuTime") => Some(500),
-        ("android/os/SystemClock", "uptimeMillis") => Some(125_000),
-        ("android/os/SystemClock", "elapsedRealtime") => Some(125_000),
-        ("android/os/SystemClock", "elapsedRealtimeNanos") => Some(125_000_000_000),
+        ("android/os/SystemClock", "uptimeMillis") => Some((jni_clock_uptime_ns() / 1_000_000) as i64),
+        ("android/os/SystemClock", "elapsedRealtime") => Some((jni_clock_uptime_ns() / 1_000_000) as i64),
+        ("android/os/SystemClock", "elapsedRealtimeNanos") => Some(jni_clock_uptime_ns() as i64),
         ("android/os/SystemClock", "currentThreadTimeMillis") => Some(100),
         _ => None,
     }
@@ -1535,6 +1588,21 @@ pub fn try_default_call_void_method(
         (Some(JObject::Map { .. }), "clear") => {
             if let Some(JObject::Map { entries, .. }) = ctx.objects.get_mut(obj) {
                 entries.clear();
+            }
+            true
+        }
+        (Some(JObject::Custom { class_name, .. }), "<init>")
+            if class_name == "java/util/Date" =>
+        {
+            let ms = args
+                .first()
+                .and_then(|v| match *v {
+                    JValue::Long(ms) => Some(ms),
+                    _ => None,
+                })
+                .unwrap_or_else(|| (jni_clock_realtime_ns() / 1_000_000) as i64);
+            if let Some(JObject::Custom { fields, .. }) = ctx.objects.get_mut(obj) {
+                fields.insert("time".to_string(), JValue::Long(ms));
             }
             true
         }
@@ -2147,8 +2215,11 @@ pub fn try_default_new_object(
     if class_name == "java/util/Date" {
         let ms = args
             .first()
-            .and_then(|v| v.as_long())
-            .unwrap_or(1_700_000_000_000);
+            .and_then(|v| match *v {
+                JValue::Long(ms) => Some(ms),
+                _ => None,
+            })
+            .unwrap_or_else(|| (jni_clock_realtime_ns() / 1_000_000) as i64);
         let mut fields = HashMap::new();
         fields.insert("time".to_string(), JValue::Long(ms));
         return Some(ctx.objects.add_local(JObject::Custom {

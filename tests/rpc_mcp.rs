@@ -435,7 +435,11 @@ fn test_mcp_server_protocol_and_tools() {
         .expect("tools/list response");
     let list: Value = serde_json::from_str(&list_raw).unwrap();
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 41);
+    assert_eq!(tools.len(), 45);
+    assert!(tools.iter().any(|t| t["name"] == "emu_set_time"));
+    assert!(tools.iter().any(|t| t["name"] == "emu_get_time"));
+    assert!(tools.iter().any(|t| t["name"] == "gui_get_context"));
+    assert!(tools.iter().any(|t| t["name"] == "gui_annotate"));
     assert!(tools.iter().any(|t| t["name"] == "trace_calltree"));
     assert!(tools.iter().any(|t| t["name"] == "trace_crypto_scan"));
     assert!(tools.iter().any(|t| t["name"] == "trace_taint"));
@@ -457,9 +461,120 @@ fn test_mcp_server_protocol_and_tools() {
     assert!(tools.iter().any(|t| t["name"] == "tt_seek"));
     assert!(tools.iter().any(|t| t["name"] == "tt_reverse_watch"));
 
-    // 5. emu_create -> emu_load -> emu_exports -> emu_call -> emu_mem_read -> emu_mem_scan -> emu_regs -> emu_eval_js
-    let created = mcp_call(&mut server, 10, "emu_create", json!({}));
+    // 5. emu_create -> emu_set_time / emu_get_time -> emu_load -> ...
+    // 验证 MCP 透传原始 64 位 JSON 整数 timeNs 不丢失低位纳秒精度
+    let created = mcp_call(
+        &mut server,
+        10,
+        "emu_create",
+        json!({
+            "timeNs": 1735000000123456789u64,
+            "clockStepNs": 0
+        }),
+    );
     let emu_id = created["emuId"].as_u64().expect("emuId");
+
+    let t0 = mcp_call(&mut server, 1001, "emu_get_time", json!({ "emuId": emu_id }));
+    assert_eq!(t0["unixNs"], json!("1735000000123456789"));
+    assert_eq!(t0["realtimeNs"], json!("1735000000123456789"));
+    assert_eq!(t0["subsecNanos"], json!(123_456_789));
+    assert_eq!(t0["clockStepNs"], json!("0"));
+    assert_eq!(t0["useRealClock"], json!(false));
+
+    let t1 = mcp_call(
+        &mut server,
+        1002,
+        "emu_set_time",
+        json!({
+            "emuId": emu_id,
+            "advanceNs": "211",
+            "clockStepNs": "5"
+        }),
+    );
+    assert_eq!(t1["unixNs"], json!("1735000000123457000"));
+    assert_eq!(t1["clockStepNs"], json!("5"));
+
+    // 验证 useRealClock: false 与 bootNs / unixNs 同次调用不会被末尾 useRealClock 覆盖
+    let t_boot = mcp_call(
+        &mut server,
+        10025,
+        "emu_set_time",
+        json!({
+            "emuId": emu_id,
+            "useRealClock": false,
+            "unixNs": "1735000000123457000",
+            "bootNs": "1735000000000000000",
+            "realtimeOffsetNs": "-0x3b9aca00"
+        }),
+    );
+    assert_eq!(t_boot["bootNs"], json!("1735000000000000000"));
+    assert_eq!(t_boot["uptimeNs"], json!("123457000"));
+    assert_eq!(t_boot["realtimeOffsetNs"], json!("-1000000000"));
+    assert_eq!(t_boot["realtimeNs"], json!("1734999999123457000"));
+
+    // 验证 emu_set_time 严格拒绝冲突/孤立/未知参数，且溢出报错时保持原子性（不污染先前 useRealClock 状态）
+    let _ = mcp_call(
+        &mut server,
+        100255,
+        "emu_set_time",
+        json!({ "emuId": emu_id, "useRealClock": true }),
+    );
+    for (req_id, bad_args) in [
+        (
+            10026,
+            json!({ "emuId": emu_id, "unixNs": "1700000000000000000", "useRealClock": true }),
+        ),
+        (10027, json!({ "emuId": emu_id, "nsec": 123 })),
+        (10028, json!({ "emuId": emu_id, "unknownField": 1 })),
+        (
+            10029,
+            json!({ "emuId": emu_id, "useRealClock": false, "unixMs": "18446744073710" }),
+        ),
+        (
+            10030,
+            json!({ "emuId": emu_id, "useRealClock": false, "sec": "18446744073", "nsec": "900000000" }),
+        ),
+        (
+            10031,
+            json!({ "emuId": emu_id, "useRealClock": false, "unixSecs": 18446744073.9 }),
+        ),
+        (
+            10032,
+            json!({ "emuId": emu_id, "bootNs": "1", "bootTimeNs": "2" }),
+        ),
+    ] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": { "name": "emu_set_time", "arguments": bad_args }
+        })
+        .to_string();
+        let raw = server.handle_message(&req).expect("response");
+        let resp: Value = serde_json::from_str(&raw).expect("valid json response");
+        assert_eq!(resp["result"]["isError"], json!(true), "expected error for {bad_args}");
+    }
+    // 上述所有 useRealClock: false + 溢出请求均已失败，useRealClock 必须仍为 true（原子性！）
+    let after_err = mcp_call(&mut server, 10033, "emu_get_time", json!({ "emuId": emu_id }));
+    assert_eq!(after_err["useRealClock"], json!(true));
+
+    let t2 = mcp_call(
+        &mut server,
+        1003,
+        "emu_set_time",
+        json!({
+            "emuId": emu_id,
+            "useRealClock": false,
+            "sec": "1700000000",
+            "nsec": "42",
+            "bootTimeNs": "1699999000000000000",
+            "realtimeOffsetNs": "0",
+            "clockStepNs": "1000000"
+        }),
+    );
+    assert_eq!(t2["unixNs"], json!("1700000000000000042"));
+    assert_eq!(t2["subsecNanos"], json!(42));
+    assert_eq!(t2["bootNs"], json!("1699999000000000000"));
 
     let loaded = mcp_call(
         &mut server,

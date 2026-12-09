@@ -2067,11 +2067,16 @@ impl TimeTravelPlayer {
     fn restore_keyframe(&mut self, kf_idx: usize) -> EmuResult<()> {
         let kf_insn = self.tape.keyframe_insn(kf_idx).unwrap_or(0);
         let state = self.get_keyframe_state(kf_idx)?;
-        self.emu.apply_tape_state(state)?;
+        // 必须先退出 LiveFork 再调用 apply_tape_state，确保 restore_tape_state 按确定性回放路径保留 BCLK 与离线 sysroot 语义
+        let was_forked = self.live_forked;
+        self.bus.set_live_fork(false);
+        if let Err(e) = self.emu.apply_tape_state(state) {
+            self.bus.set_live_fork(was_forked);
+            return Err(e);
+        }
         let ev_cursor = self.bus.event_cursor_for_keyframe(kf_insn);
         self.bus.set_cur_insn(kf_insn);
         self.bus.set_replay_cursor(ev_cursor);
-        self.bus.set_live_fork(false);
         self.live_forked = false;
         self.cur_insn = kf_insn;
         self.micro_ring.clear();
@@ -2102,6 +2107,9 @@ impl TimeTravelPlayer {
         if self.emu.restore_snapshot(&self.micro_ring[idx].emu_snap).is_err() {
             return Ok(false);
         }
+        // 先退出 LiveFork 再调用 restore_tape_state，避免 is_tt_replaying() 返回 false 导致 boot_clock_ns/sysroot_mounts 误走实钟分支
+        let was_forked = self.live_forked;
+        self.bus.set_live_fork(false);
         {
             let d = self.emu.cpu_mut().get_data_mut();
             d.vfs.restore_tape_state(vfs_state);
@@ -2119,12 +2127,12 @@ impl TimeTravelPlayer {
             d.mem = mem;
             d.trampolines = tramps;
             if res.is_err() {
+                self.bus.set_live_fork(was_forked);
                 return Ok(false);
             }
         }
         self.bus.set_cur_insn(insn);
         self.bus.set_replay_cursor(ev_cursor);
-        self.bus.set_live_fork(false);
         self.live_forked = false;
         self.cur_insn = insn;
         Ok(true)

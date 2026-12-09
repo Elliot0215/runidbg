@@ -1463,6 +1463,22 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.u32(0x4243_4C4B);
         w.u64(boot_ns);
     }
+    // 13. 可选尾部扩展块（魔数 "NCLK" = 0x4E43_4C4B，仅在非默认值时写入以保证默认磁带对旧解码器向前兼容）：
+    //     持久化纳秒步进 `clock_step_ns` 与 `CLOCK_REALTIME` 偏移 `realtime_offset_ns`
+    let step_val = c.vfs.clock_step_ns.unwrap_or(1_000_000);
+    let rt_off_val = c.vfs.realtime_offset_ns.unwrap_or(0);
+    if step_val != 1_000_000 || rt_off_val != 0 {
+        w.u32(0x4E43_4C4B);
+        w.u64(step_val);
+        w.i64(rt_off_val);
+    }
+    // 14. 可选尾部扩展块（魔数 "XCLK" = 0x5843_4C4B，仅在显式 boot_clock 或实钟累积快进非零时写入）：
+    //     持久化 `boot_clock_explicit` 标志与 `real_clock_advance_ns`
+    if c.vfs.boot_clock_explicit || c.vfs.real_clock_advance_ns != 0 {
+        w.u32(0x5843_4C4B);
+        w.u8(u8::from(c.vfs.boot_clock_explicit));
+        w.u64(c.vfs.real_clock_advance_ns);
+    }
     Ok(())
 }
 
@@ -2023,6 +2039,10 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         libc_rand_state: 1,
         mono_clock_ns,
         boot_clock_ns: None,
+        clock_step_ns: None,
+        realtime_offset_ns: None,
+        boot_clock_explicit: false,
+        real_clock_advance_ns: 0,
         use_real_clock,
         net,
         popen_outputs,
@@ -2035,6 +2055,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     let mut seen_rng2 = false;
     let mut seen_hled = false;
     let mut seen_bclk = false;
+    let mut seen_nclk = false;
+    let mut seen_xclk = false;
     while r.remaining() > 0 {
         let tag = r.u32()?;
         match tag {
@@ -2122,6 +2144,17 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
             0x4243_4C4B if !seen_bclk => {
                 seen_bclk = true;
                 vfs.boot_clock_ns = Some(r.u64()?);
+            }
+            0x4E43_4C4B if !seen_nclk => {
+                seen_nclk = true;
+                vfs.clock_step_ns = Some(r.u64()?);
+                vfs.realtime_offset_ns = Some(r.i64()?);
+            }
+            0x5843_4C4B if !seen_xclk => {
+                seen_xclk = true;
+                let flags = r.u8()?;
+                vfs.boot_clock_explicit = (flags & 1) != 0;
+                vfs.real_clock_advance_ns = r.u64()?;
             }
             other => {
                 return Err(EmuError::Backend(format!(

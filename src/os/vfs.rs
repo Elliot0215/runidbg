@@ -38,11 +38,18 @@ pub(crate) enum OpenFileKind {
     },
 }
 
-/// VFS 打开文件描述符表的轻量快照（供 `EmuSnapshot` 与 `TrampolineSnapshot` 同步回滚，避免 `FILE*` 指向已关闭或泄露的 VFS FD）
+/// VFS 打开文件描述符表与虚拟时钟状态的轻量快照（供 `EmuSnapshot` 同步回滚）
 #[derive(Debug, Clone)]
 pub(crate) struct VfsFdSnapshot {
     fds: BTreeMap<i32, OpenFile>,
     next_fd: i32,
+    mono_clock_ns: u64,
+    boot_clock_ns: u64,
+    clock_step_ns: u64,
+    realtime_offset_ns: i64,
+    real_clock_advance_ns: u64,
+    boot_clock_explicit: bool,
+    use_real_clock: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +79,14 @@ pub(crate) struct VfsTapeState {
     pub mono_clock_ns: u64,
     /// 可选虚拟开机时间戳（纳秒，由 `.rtape` 尾部块 `"BCLK"` 持久化；旧版磁带解码为 `None`）
     pub boot_clock_ns: Option<u64>,
+    /// 可选每次虚拟时钟读取步进纳秒（由 `.rtape` 尾部块 `"NCLK"` 持久化；默认 `1_000_000`）
+    pub clock_step_ns: Option<u64>,
+    /// 可选 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移（由 `.rtape` 尾部块 `"NCLK"` 持久化；默认 `0`）
+    pub realtime_offset_ns: Option<i64>,
+    /// 是否由用户显式设置过 `boot_clock_ns`（由 `.rtape` 尾部块 `"XCLK"` 持久化；默认 `false`）
+    pub boot_clock_explicit: bool,
+    /// `use_real_clock == true` 期间通过 `sleep`/`advance_clock_nanos` 累积的快进偏移（由 `"XCLK"` 持久化）
+    pub real_clock_advance_ns: u64,
     pub use_real_clock: bool,
     pub net: crate::os::net::NetTapeState,
     pub popen_outputs: Vec<(String, Vec<u8>)>,
@@ -108,10 +123,18 @@ pub struct VirtualFs {
     rng_state: u64,
     /// libc 用户态 PRNG 状态（专供 `rand`/`random`/`srand`/`srandom`，POSIX 默认初值 1）
     libc_rand_state: u64,
-    /// 虚拟单调时钟（纳秒），每次调用递增 1ms，防止时间差反调试
+    /// 虚拟单调时钟（纳秒），默认每次调用递增 `clock_step_ns`（默认 1ms），支持设置任意 ns 步进或冻结（0ns）
     pub mono_clock_ns: u64,
-    /// 虚拟开机时间戳（纳秒），用于 `SYS_sysinfo` 计算合理相对 `uptime`（避免返回 ~53.9 年与负 `boot_time`）
+    /// 虚拟开机时间戳（纳秒），用于 `SYS_sysinfo` 与 `SystemClock.elapsedRealtimeNanos()` 计算相对运行时间
     pub boot_clock_ns: u64,
+    /// 确定性虚拟时钟每次读取递增的纳秒数（默认 `1_000_000` = 1ms；设为 `0` 可精确冻结时间到纳秒）
+    pub clock_step_ns: u64,
+    /// `CLOCK_REALTIME` 相对 `mono_clock_ns` 的有符号纳秒偏移（默认 `0`，两者同步）
+    pub realtime_offset_ns: i64,
+    /// `use_real_clock == true` 模式下由 `nanosleep`/`sleep`/`advance_clock_nanos` 累积的虚拟快进纳秒偏移
+    real_clock_advance_ns: u64,
+    /// 用户是否通过 `set_boot_clock_nanos` 显式设置了 `boot_clock_ns`（防止后续 `set_clock_*`/`set_use_real_clock` 静默覆盖）
+    boot_clock_explicit: bool,
     /// 为 true 时直接读取宿主机真实时间（适用于需要当前 Unix 时间戳的实签场景）
     pub use_real_clock: bool,
     /// 缺环境自动诊断器（关闭时零开销）
@@ -206,6 +229,10 @@ impl VirtualFs {
             libc_rand_state: 1,
             mono_clock_ns: 1_700_000_000_000_000_000,
             boot_clock_ns: 1_700_000_000_000_000_000 - 3600 * 1_000_000_000,
+            clock_step_ns: 1_000_000,
+            realtime_offset_ns: 0,
+            real_clock_advance_ns: 0,
+            boot_clock_explicit: false,
             use_real_clock: false,
             diag: EnvDiag::new(),
             breadcrumbs: BreadcrumbRing::new(),
@@ -276,18 +303,32 @@ impl VirtualFs {
         &self.diag
     }
 
-    /// 捕获当前打开 FD 表快照（供 `EmuSnapshot` 恢复时与 `stdio_streams`/`dir_streams` 保持一致）
+    /// 捕获当前打开 FD 表与虚拟时钟状态快照（供 `EmuSnapshot` 恢复时同步复位 FD 与时钟）
     pub(crate) fn capture_fd_snapshot(&self) -> VfsFdSnapshot {
         VfsFdSnapshot {
             fds: self.fds.clone(),
             next_fd: self.next_fd,
+            mono_clock_ns: self.mono_clock_ns,
+            boot_clock_ns: self.boot_clock_ns,
+            clock_step_ns: self.clock_step_ns,
+            realtime_offset_ns: self.realtime_offset_ns,
+            real_clock_advance_ns: self.real_clock_advance_ns,
+            boot_clock_explicit: self.boot_clock_explicit,
+            use_real_clock: self.use_real_clock,
         }
     }
 
-    /// 恢复打开 FD 表快照
+    /// 恢复打开 FD 表与虚拟时钟状态快照
     pub(crate) fn restore_fd_snapshot(&mut self, snap: &VfsFdSnapshot) {
         self.fds = snap.fds.clone();
         self.next_fd = snap.next_fd;
+        self.mono_clock_ns = snap.mono_clock_ns;
+        self.boot_clock_ns = snap.boot_clock_ns;
+        self.clock_step_ns = snap.clock_step_ns;
+        self.realtime_offset_ns = snap.realtime_offset_ns;
+        self.real_clock_advance_ns = snap.real_clock_advance_ns;
+        self.boot_clock_explicit = snap.boot_clock_explicit;
+        self.use_real_clock = snap.use_real_clock;
     }
 
     pub(crate) fn export_tape_state(&self) -> VfsTapeState {
@@ -320,6 +361,10 @@ impl VirtualFs {
             libc_rand_state: self.libc_rand_state,
             mono_clock_ns: self.mono_clock_ns,
             boot_clock_ns: Some(self.boot_clock_ns),
+            clock_step_ns: Some(self.clock_step_ns),
+            realtime_offset_ns: Some(self.realtime_offset_ns),
+            boot_clock_explicit: self.boot_clock_explicit,
+            real_clock_advance_ns: self.real_clock_advance_ns,
             use_real_clock: self.use_real_clock,
             net: self.net.export_tape_state(),
             popen_outputs: self
@@ -368,13 +413,22 @@ impl VirtualFs {
             state.libc_rand_state
         };
         self.mono_clock_ns = state.mono_clock_ns;
+        self.clock_step_ns = state.clock_step_ns.unwrap_or(1_000_000);
+        self.realtime_offset_ns = state.realtime_offset_ns.unwrap_or(0);
+        self.real_clock_advance_ns = if self.is_tt_replaying() {
+            0
+        } else {
+            state.real_clock_advance_ns
+        };
+        self.boot_clock_explicit = state.boot_clock_explicit;
         self.use_real_clock = state.use_real_clock;
-        if state.use_real_clock && !self.is_tt_replaying() {
+        if state.use_real_clock && !self.is_tt_replaying() && !state.boot_clock_explicit {
             let boot_anchor_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
+                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
                 .unwrap_or(state.mono_clock_ns);
             self.boot_clock_ns = boot_anchor_ns.saturating_sub(3600 * 1_000_000_000);
+            self.boot_clock_explicit = false;
         } else {
             self.boot_clock_ns = state
                 .boot_clock_ns
@@ -402,38 +456,153 @@ impl VirtualFs {
         self.device = profile;
     }
 
+    fn host_now_ns(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(self.mono_clock_ns)
+            .saturating_add(self.real_clock_advance_ns)
+            .max(self.mono_clock_ns)
+    }
+
     /// 切换是否使用宿主机真实时间戳（默认关闭，使用确定性虚拟时钟）
     pub fn set_use_real_clock(&mut self, enabled: bool) {
-        self.use_real_clock = enabled;
-        if enabled {
-            if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-                let now_ns = d.as_nanos() as u64;
-                self.mono_clock_ns = now_ns;
-                self.boot_clock_ns = now_ns.saturating_sub(3600 * 1_000_000_000);
+        if self.is_tt_replaying() {
+            self.use_real_clock = enabled;
+            return;
+        }
+        if self.use_real_clock == enabled {
+            return;
+        }
+        if !enabled {
+            // true -> false 切回确定性时钟时先快照当前真实时间（含累积 advance），保留已有 boot_clock_ns 避免 uptime 倒退
+            self.mono_clock_ns = self.host_now_ns();
+            self.real_clock_advance_ns = 0;
+            self.use_real_clock = false;
+            if self.boot_clock_ns > self.mono_clock_ns {
+                self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
             }
         } else {
-            self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
+            // false -> true 切入宿主机真实纳秒时钟
+            self.use_real_clock = true;
+            self.real_clock_advance_ns = 0;
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                .unwrap_or(self.mono_clock_ns);
+            self.mono_clock_ns = now_ns;
+            if !self.boot_clock_explicit || self.boot_clock_ns > self.mono_clock_ns {
+                self.boot_clock_ns = now_ns.saturating_sub(3600 * 1_000_000_000);
+            }
         }
     }
 
     /// 手动设置虚拟时钟基准（Unix 秒），同时切回确定性虚拟时钟模式
     pub fn set_clock_secs(&mut self, unix_secs: u64) {
+        self.set_clock_nanos(unix_secs.saturating_mul(1_000_000_000));
+    }
+
+    /// 手动设置虚拟时钟基准（Unix 毫秒），同时切回确定性虚拟时钟模式
+    pub fn set_clock_millis(&mut self, unix_ms: u64) {
+        self.set_clock_nanos(unix_ms.saturating_mul(1_000_000));
+    }
+
+    /// 手动设置虚拟时钟基准（Unix 纳秒），支持精确纳秒对齐并切回确定性虚拟时钟模式
+    pub fn set_clock_nanos(&mut self, unix_ns: u64) {
         self.use_real_clock = false;
-        self.mono_clock_ns = unix_secs.saturating_mul(1_000_000_000);
-        self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
+        self.real_clock_advance_ns = 0;
+        self.mono_clock_ns = unix_ns;
+        if !self.boot_clock_explicit || self.boot_clock_ns > self.mono_clock_ns {
+            self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
+        }
+    }
+
+    /// 按 `(secs, nanos)` 精确设置虚拟时钟基准（`nanos >= 1e9` 自动向秒进位，不丢弃进位秒）
+    pub fn set_clock_timespec(&mut self, secs: u64, nanos: u32) {
+        let total = secs
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::from(nanos));
+        self.set_clock_nanos(total);
+    }
+
+    /// 设置确定性虚拟时钟每次读取的纳秒步进（默认 `1_000_000` = 1ms；设为 `0` 冻结为精确设定值，`1` 为每读递增 1ns）
+    pub fn set_clock_step_nanos(&mut self, step_ns: u64) {
+        self.clock_step_ns = step_ns;
+    }
+
+    /// 查询当前确定性虚拟时钟步进（纳秒）
+    pub fn clock_step_nanos(&self) -> u64 {
+        self.clock_step_ns
+    }
+
+    /// 单独设置虚拟开机时间戳（纳秒），用于精确控制 `sysinfo().uptime`、`CLOCK_BOOTTIME` 与 `SystemClock.elapsedRealtimeNanos()`
+    pub fn set_boot_clock_nanos(&mut self, boot_ns: u64) {
+        self.boot_clock_ns = boot_ns;
+        self.boot_clock_explicit = true;
+    }
+
+    /// 设置 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移（默认 0）
+    pub fn set_realtime_offset_nanos(&mut self, offset_ns: i64) {
+        self.realtime_offset_ns = offset_ns;
+    }
+
+    /// 将虚拟时钟向前推进精确 `delta_ns` 纳秒（真实时钟模式下同步累计到 `real_clock_advance_ns`，保证不丢推进且绝不倒退）
+    pub fn advance_clock_nanos(&mut self, delta_ns: u64) -> u64 {
+        if self.use_real_clock && !self.is_tt_replaying() {
+            self.real_clock_advance_ns = self.real_clock_advance_ns.saturating_add(delta_ns);
+            let now = self.host_now_ns();
+            self.mono_clock_ns = now;
+            now
+        } else {
+            self.mono_clock_ns = self.mono_clock_ns.saturating_add(delta_ns);
+            self.mono_clock_ns
+        }
+    }
+
+    #[inline]
+    fn apply_realtime_offset(&self, base_ns: u64) -> u64 {
+        let shifted = (base_ns as i128).saturating_add(i128::from(self.realtime_offset_ns));
+        shifted.clamp(0, i128::from(u64::MAX)) as u64
+    }
+
+    /// 非破坏性查看当前单调仿真时钟（纳秒，不触发自增也不写入 TT 事件流）
+    pub fn clock_nanos(&self) -> u64 {
+        if self.use_real_clock && !self.is_tt_replaying() {
+            self.host_now_ns()
+        } else {
+            self.mono_clock_ns
+        }
+    }
+
+    /// 非破坏性查看当前 `CLOCK_REALTIME`（纳秒，含 `realtime_offset_ns`）
+    pub fn realtime_clock_nanos(&self) -> u64 {
+        self.apply_realtime_offset(self.clock_nanos())
+    }
+
+    /// 原子快照当前 `(mono_ns, realtime_ns, uptime_ns)`（仅读取一次宿主机时钟，避免两次 `SystemTime::now()` 竞态）
+    pub fn clock_snapshot(&self) -> (u64, u64, u64) {
+        let mono_ns = self.clock_nanos();
+        let realtime_ns = self.apply_realtime_offset(mono_ns);
+        let uptime_ns = mono_ns.saturating_sub(self.boot_clock_ns).max(1);
+        (mono_ns, realtime_ns, uptime_ns)
+    }
+
+    /// 供内置 JNI 时钟方法使用的录制/步进感知快照 `(mono_ns, realtime_ns, uptime_ns)`（走 `current_clock_ns()` 与 `tt_bus` 严格锁步）
+    pub fn sample_clock_snapshot_for_jni(&mut self) -> (u64, u64, u64) {
+        let mono_ns = self.current_clock_ns();
+        let realtime_ns = self.apply_realtime_offset(mono_ns);
+        let uptime_ns = mono_ns.saturating_sub(self.boot_clock_ns).max(1);
+        (mono_ns, realtime_ns, uptime_ns)
+    }
+
+    /// 返回相对虚拟开机时刻的运行纳秒数（只读查询）
+    pub fn uptime_nanos(&self) -> u64 {
+        self.clock_nanos().saturating_sub(self.boot_clock_ns).max(1)
     }
 
     /// 返回相对虚拟开机时刻的运行秒数（只读查询）
     pub fn uptime_secs(&self) -> i64 {
-        let cur_ns = if self.use_real_clock && !self.is_tt_replaying() {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(self.mono_clock_ns)
-        } else {
-            self.mono_clock_ns
-        };
-        (cur_ns.saturating_sub(self.boot_clock_ns) / 1_000_000_000).max(1) as i64
+        (self.uptime_nanos() / 1_000_000_000).max(1) as i64
     }
 
     /// 返回相对虚拟开机时刻的运行秒数，并在 `use_real_clock` 开启时经由 `current_clock_ns()` 走 `tt_bus` 记录/回放以保证时间旅行确定性
@@ -446,7 +615,7 @@ impl VirtualFs {
         (cur_ns.saturating_sub(self.boot_clock_ns) / 1_000_000_000).max(1) as i64
     }
 
-    /// 获取当前仿真时钟（纳秒）：时间旅行回放时严格按 `use_real_clock` 返回录制时间戳且绝不回退宿主机实时时钟；否则按 `use_real_clock` 读取实时或确定性递增 1ms
+    /// 获取当前仿真时钟（纳秒）：时间旅行回放时严格按 `use_real_clock` 返回录制时间戳且绝不回退宿主机实时时钟；否则按 `use_real_clock` 读取实时（含累积快进偏移并保证单调）或按 `clock_step_ns` 确定性递增
     pub fn current_clock_ns(&mut self) -> u64 {
         if self.use_real_clock {
             if let Some(bus) = &self.tt_bus {
@@ -456,22 +625,83 @@ impl VirtualFs {
                         return replayed;
                     }
                     // 确定性回放模式下若事件流缺失，绝不读取宿主机 SystemTime::now()
-                    self.mono_clock_ns = self.mono_clock_ns.saturating_add(1_000_000);
+                    self.mono_clock_ns = self.mono_clock_ns.saturating_add(self.clock_step_ns);
                     return self.mono_clock_ns;
                 }
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(self.mono_clock_ns);
+            let now = self.host_now_ns();
             self.mono_clock_ns = now;
             if let Some(bus) = &self.tt_bus {
                 bus.record_clock_read(now);
             }
             now
         } else {
-            self.mono_clock_ns = self.mono_clock_ns.saturating_add(1_000_000);
+            self.mono_clock_ns = self.mono_clock_ns.saturating_add(self.clock_step_ns);
             self.mono_clock_ns
+        }
+    }
+
+    /// 按 Linux `clockid_t` 读取当前纳秒时间：
+    /// - `0` (`CLOCK_REALTIME`) / `5` (`CLOCK_REALTIME_COARSE`) / `8` (`CLOCK_REALTIME_ALARM`) / `11` (`CLOCK_TAI`)
+    /// - `1` (`CLOCK_MONOTONIC`) / `4` (`CLOCK_MONOTONIC_RAW`) / `6` (`CLOCK_MONOTONIC_COARSE`)
+    /// - `7` (`CLOCK_BOOTTIME`) / `9` (`CLOCK_BOOTTIME_ALARM`) / `2` (`CLOCK_PROCESS_CPUTIME_ID`) / `3` (`CLOCK_THREAD_CPUTIME_ID`)：返回相对开机时刻的纳秒时间
+    pub fn current_clock_ns_for_id(&mut self, clk_id: i32) -> Result<u64, i64> {
+        match clk_id {
+            0 | 5 | 8 | 11 => {
+                let base = self.current_clock_ns();
+                Ok(self.apply_realtime_offset(base))
+            }
+            1 | 4 | 6 => Ok(self.current_clock_ns()),
+            2 | 3 | 7 | 9 => {
+                let now = self.current_clock_ns();
+                Ok(now.saturating_sub(self.boot_clock_ns))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// 校验 `clock_nanosleep` 的 `clk_id` 合法性（与 Linux `clockid_to_kclock` 顺序一致，先于读取 `req`）
+    pub fn validate_clock_nanosleep_id(&self, clk_id: i32) -> Result<(), i64> {
+        const EOPNOTSUPP: i64 = -95;
+        match clk_id {
+            0 | 1 | 2 | 7 | 8 | 9 | 11 => Ok(()),
+            4..=6 => Err(EOPNOTSUPP),
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// 统一实现 Linux `clock_nanosleep(clk_id, flags, req)` 语义：
+    /// - 仅支持 `CLOCK_REALTIME (0)`、`CLOCK_MONOTONIC (1)`、`CLOCK_PROCESS_CPUTIME_ID (2)`、`CLOCK_BOOTTIME (7)`、`CLOCK_REALTIME_ALARM (8)`、`CLOCK_BOOTTIME_ALARM (9)`、`CLOCK_TAI (11)`；
+    /// - `CLOCK_MONOTONIC_RAW (4)` / `CLOCK_REALTIME_COARSE (5)` / `CLOCK_MONOTONIC_COARSE (6)` 返回 `-EOPNOTSUPP (-95)`；
+    /// - `CLOCK_THREAD_CPUTIME_ID (3)` 及未知 `clk_id` 返回 `-EINVAL (-22)`；
+    /// - `abs_time == true` (`TIMER_ABSTIME`) 在对应 `clk_id` 的无截断 `i128` 域内计算差值并快进虚拟时钟。
+    pub fn clock_nanosleep(&mut self, clk_id: i32, abs_time: bool, req_ns: u64) -> Result<(), i64> {
+        self.validate_clock_nanosleep_id(clk_id)?;
+        if abs_time {
+            let base = i128::from(self.clock_nanos());
+            let cur_i128: i128 = match clk_id {
+                0 | 8 | 11 => base + i128::from(self.realtime_offset_ns),
+                1 => base,
+                2 | 7 | 9 => base - i128::from(self.boot_clock_ns),
+                _ => return Err(EINVAL),
+            };
+            let diff = i128::from(req_ns) - cur_i128;
+            if diff > 0 {
+                let delta = diff.min(i128::from(u64::MAX)) as u64;
+                self.advance_clock_nanos(delta);
+            }
+        } else {
+            self.advance_clock_nanos(req_ns);
+        }
+        Ok(())
+    }
+
+    /// 返回指定 Linux `clockid_t` 的时钟分辨率（纳秒）：高精度时钟为 `1ns`，`_COARSE` 时钟为 `1_000_000ns` (1ms)
+    pub fn clock_resolution_ns(&self, clk_id: i32) -> Result<u64, i64> {
+        match clk_id {
+            0 | 1 | 2 | 3 | 4 | 7 | 8 | 9 | 11 => Ok(1),
+            5 | 6 => Ok(1_000_000),
+            _ => Err(EINVAL),
         }
     }
 

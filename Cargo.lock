@@ -788,12 +788,13 @@ dependencies = [
 
 [[package]]
 name = "runidbg-arm64-emu-tracer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "async-channel",
  "axum",
  "bad64",
+ "cc",
  "dynarmic",
  "flate2",
  "goblin",
@@ -809,8 +810,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "runidbg-ffi"
+version = "0.6.3"
+dependencies = [
+ "bad64",
+ "runidbg-arm64-emu-tracer",
+ "serde_json",
+]
+
+[[package]]
 name = "runidbg-zygisk"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cc",
  "libc",
