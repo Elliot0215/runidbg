@@ -12,7 +12,8 @@ use crate::diag::EnvDiag;
 use crate::jni::handler::{
     default_call_object_method, default_call_static_object_method,
     try_default_call_boolean_method, try_default_call_char_method, try_default_call_int_method,
-    try_default_call_long_method, try_default_call_static_long_method,
+    try_default_call_long_method, try_default_call_static_boolean_method,
+    try_default_call_static_long_method, try_default_call_static_void_method,
     try_default_call_void_method,
 };
 use crate::jni::{
@@ -519,7 +520,11 @@ fn js_to_jobject_inner<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObje
         }
     }
     if let Some(n) = val.as_number() {
-        return JObjectRef(n as u64);
+        return JObjectRef(if n.is_finite() && n >= 0.0 {
+            n as u64
+        } else {
+            0
+        });
     }
     if let Some(bi) = val.as_big_int() {
         if let Ok(v) = bi.clone().to_i64() {
@@ -616,11 +621,20 @@ impl JniHandler for JsJniHandler {
     ) -> JObjectRef {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         let mut out = JObjectRef::NULL;
+        let ret_char_array = method.sig.starts_with('(') && method.sig.ends_with(")[C");
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, v, objs| {
+            if ret_char_array {
+                if let Some(s) = v.as_string() {
+                    if let Ok(rust_s) = s.to_string() {
+                        out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
+                        return;
+                    }
+                }
+            }
             out = js_to_jobject(v, objs);
         }) {
             return out;
@@ -630,6 +644,14 @@ impl JniHandler for JsJniHandler {
             return default_ret;
         }
         if self.invoke_unhandled(ctx, "CallObjectMethod", &cls, Some(obj), method, args, |_, v, objs| {
+            if ret_char_array {
+                if let Some(s) = v.as_string() {
+                    if let Ok(rust_s) = s.to_string() {
+                        out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
+                        return;
+                    }
+                }
+            }
             out = js_to_jobject(v, objs);
         }) {
             return out;
@@ -645,7 +667,16 @@ impl JniHandler for JsJniHandler {
         args: &[JValue],
     ) -> JObjectRef {
         let mut out = JObjectRef::NULL;
+        let ret_char_array = method.sig.starts_with('(') && method.sig.ends_with(")[C");
         if self.invoke_hook(ctx, class_name, None, method, args, |_, v, objs| {
+            if ret_char_array {
+                if let Some(s) = v.as_string() {
+                    if let Ok(rust_s) = s.to_string() {
+                        out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
+                        return;
+                    }
+                }
+            }
             out = js_to_jobject(v, objs);
         }) {
             return out;
@@ -662,6 +693,14 @@ impl JniHandler for JsJniHandler {
             method,
             args,
             |_, v, objs| {
+                if ret_char_array {
+                    if let Some(s) = v.as_string() {
+                        if let Ok(rust_s) = s.to_string() {
+                            out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
+                            return;
+                        }
+                    }
+                }
                 out = js_to_jobject(v, objs);
             },
         ) {
@@ -679,8 +718,8 @@ impl JniHandler for JsJniHandler {
     ) -> bool {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         let mut out = false;
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, v, _| {
@@ -705,7 +744,15 @@ impl JniHandler for JsJniHandler {
         args: &[JValue],
     ) -> bool {
         let mut out = false;
-        self.invoke_js(
+        if self.invoke_hook(ctx, class_name, None, method, args, |_, v, _| {
+            out = js_to_bool(&v);
+        }) {
+            return out;
+        }
+        if let Some(v) = try_default_call_static_boolean_method(ctx, class_name, method, args) {
+            return v;
+        }
+        self.invoke_unhandled(
             ctx,
             "CallStaticBooleanMethod",
             class_name,
@@ -741,8 +788,8 @@ impl JniHandler for JsJniHandler {
     ) -> u16 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         let mut out = 0u16;
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, v, _| {
@@ -783,8 +830,8 @@ impl JniHandler for JsJniHandler {
     ) -> i32 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         let mut out = 0i32;
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, v, _| {
@@ -810,8 +857,8 @@ impl JniHandler for JsJniHandler {
     ) -> i64 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         let mut out = 0i64;
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, v, _| {
@@ -867,8 +914,8 @@ impl JniHandler for JsJniHandler {
     ) {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, _, _| {}) {
             return;
@@ -998,7 +1045,13 @@ impl JniHandler for JsJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
-        self.invoke_js(
+        if self.invoke_hook(ctx, class_name, None, method, args, |_, _, _| {}) {
+            return;
+        }
+        if try_default_call_static_void_method(ctx, class_name, method, args) {
+            return;
+        }
+        self.invoke_unhandled(
             ctx,
             "CallStaticVoidMethod",
             class_name,
@@ -1046,8 +1099,8 @@ impl JniHandler for JsJniHandler {
     ) -> JObjectRef {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1098,8 +1151,8 @@ impl JniHandler for JsJniHandler {
     ) -> bool {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1122,8 +1175,8 @@ impl JniHandler for JsJniHandler {
     ) -> i8 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1146,8 +1199,8 @@ impl JniHandler for JsJniHandler {
     ) -> u16 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1170,8 +1223,8 @@ impl JniHandler for JsJniHandler {
     ) -> i16 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1194,8 +1247,8 @@ impl JniHandler for JsJniHandler {
     ) -> i32 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1218,8 +1271,8 @@ impl JniHandler for JsJniHandler {
     ) -> i64 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1242,8 +1295,8 @@ impl JniHandler for JsJniHandler {
     ) -> f32 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),
@@ -1266,8 +1319,8 @@ impl JniHandler for JsJniHandler {
     ) -> f64 {
         let cls = ctx
             .objects
-            .get(obj)
-            .map(|o| o.class_name().to_string())
+            .object_class_name(obj)
+            .map(str::to_string)
             .unwrap_or_else(|| field.class_name.clone());
         let pseudo = MethodDesc {
             class_name: field.class_name.clone(),

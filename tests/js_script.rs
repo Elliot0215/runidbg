@@ -1247,3 +1247,442 @@ fn js_builtin_jdk_and_android_models() {
     JsRunner::run_source_with_args(script, &[]).expect("built-in JDK/Android models test failed");
 }
 
+#[test]
+fn js_new_object_fields_and_char_array_jni_semantics() {
+    let script = r#"
+        const emu = Emu.create();
+        const envPtr = emu.jni.envPtr;
+        const vtable = Number(emu.mem.readU64(envPtr));
+        const slot = (n) => Number(emu.mem.readU64(vtable + n * 8));
+        const scratch = emu.mem.alloc(4096);
+        let off = 0;
+        const ws = (s) => {
+            const p = scratch + off;
+            emu.mem.writeCString(p, s);
+            off += s.length + 8;
+            return p;
+        };
+
+        const fnFindClass = slot(6);
+        const fnIsAssignableFrom = slot(11);
+        const fnExceptionClear = slot(17);
+        const fnPushLocalFrame = slot(19);
+        const fnPopLocalFrame = slot(20);
+        const fnDeleteLocalRef = slot(23);
+        const fnGetObjectClass = slot(31);
+        const fnIsInstanceOf = slot(32);
+        const fnGetMethodID = slot(33);
+        const fnCallObj = slot(34);
+        const fnCallVoid = slot(61);
+        const fnGetFieldID = slot(94);
+        const fnGetObjField = slot(95);
+        const fnGetBoolField = slot(96);
+        const fnGetByteField = slot(97);
+        const fnGetCharField = slot(98);
+        const fnGetShortField = slot(99);
+        const fnGetIntField = slot(100);
+        const fnGetLongField = slot(101);
+        const fnGetFloatField = slot(102);
+        const fnGetDoubleField = slot(103);
+        const fnGetStaticMethodID = slot(113);
+        const fnCallStaticObj = slot(114);
+        const fnCallStaticBool = slot(117);
+        const fnCallStaticVoid = slot(141);
+        const fnGetStaticFieldID = slot(144);
+        const fnGetStaticObjField = slot(145);
+        const fnGetStaticBoolField = slot(146);
+        const fnGetStaticByteField = slot(147);
+        const fnGetStaticCharField = slot(148);
+        const fnGetStaticShortField = slot(149);
+        const fnGetStaticIntField = slot(150);
+        const fnGetStaticLongField = slot(151);
+        const fnGetStaticFloatField = slot(152);
+        const fnGetStaticDoubleField = slot(153);
+        const fnGetArrayLength = slot(171);
+        const fnNewObjectArray = slot(172);
+        const fnNewByteArray = slot(176);
+        const fnNewFloatArray = slot(181);
+        const fnGetByteArrayElements = slot(184);
+        const fnGetCharArrayElements = slot(185);
+        const fnReleaseByteArrayElements = slot(192);
+        const fnReleaseCharArrayElements = slot(193);
+        const fnGetCharArrayRegion = slot(201);
+        const fnSetByteArrayRegion = slot(208);
+        const fnSetCharArrayRegion = slot(209);
+        const fnSetFloatArrayRegion = slot(213);
+        const fnExceptionCheck = slot(228);
+
+        // 1. newObject 预置对象句柄 / 字符串 / TypedArray / 数值字段均可被 JNI Get*Field 读取
+        emu.call(fnPushLocalFrame, envPtr, 16);
+        const intArr = emu.jni.newIntArray([10, 20, 30]);
+        const charArr = emu.jni.newCharArray("AB中");
+        const inst = emu.jni.newObject("cas/g0", {
+            j: intArr,
+            f: "0e",
+            c: charArr,
+            rawChars: new Uint16Array([0x58, 0x59]),
+            rawBytes: new Uint8Array([1, 2, 3]),
+            n: 42,
+            big: 1700000000000,
+            ratio: 1.5,
+            flag: true,
+        });
+        emu.call(fnPopLocalFrame, envPtr, inst);
+
+        const clsG0 = emu.call(fnFindClass, envPtr, ws("cas/g0"));
+        const fidJ = emu.call(fnGetFieldID, envPtr, clsG0, ws("j"), ws("[I"));
+        const fidF = emu.call(fnGetFieldID, envPtr, clsG0, ws("f"), ws("Ljava/lang/String;"));
+        const fidC = emu.call(fnGetFieldID, envPtr, clsG0, ws("c"), ws("[C"));
+        const fidRC = emu.call(fnGetFieldID, envPtr, clsG0, ws("rawChars"), ws("[C"));
+        const fidRB = emu.call(fnGetFieldID, envPtr, clsG0, ws("rawBytes"), ws("[B"));
+        const fidN = emu.call(fnGetFieldID, envPtr, clsG0, ws("n"), ws("I"));
+        const fidBig = emu.call(fnGetFieldID, envPtr, clsG0, ws("big"), ws("J"));
+        const fidRatio = emu.call(fnGetFieldID, envPtr, clsG0, ws("ratio"), ws("D"));
+        const fidFlag = emu.call(fnGetFieldID, envPtr, clsG0, ws("flag"), ws("Z"));
+
+        const gotJ = emu.call(fnGetObjField, envPtr, inst, fidJ);
+        if (!gotJ || emu.call(fnGetArrayLength, envPtr, gotJ) !== 3) {
+            throw new Error("newObject int[] field j failed: gotJ=" + gotJ);
+        }
+        if (JSON.stringify(emu.jni.getIntArray(gotJ)) !== "[10,20,30]") {
+            throw new Error("int[] contents mismatch");
+        }
+        const gotF = emu.call(fnGetObjField, envPtr, inst, fidF);
+        if (emu.jni.getString(gotF) !== "0e") {
+            throw new Error("newObject string field f mismatch: " + emu.jni.getString(gotF));
+        }
+        const gotC = emu.call(fnGetObjField, envPtr, inst, fidC);
+        if (emu.jni.getCharArray(gotC) !== "AB中") {
+            throw new Error("newObject char[] field c mismatch");
+        }
+        const gotRC = emu.call(fnGetObjField, envPtr, inst, fidRC);
+        if (emu.jni.getCharArray(gotRC) !== "XY") {
+            throw new Error("newObject Uint16Array field rawChars mismatch");
+        }
+        const gotRB = emu.call(fnGetObjField, envPtr, inst, fidRB);
+        if (JSON.stringify(emu.jni.getByteArray(gotRB)) !== "[1,2,3]") {
+            throw new Error("newObject Uint8Array field rawBytes mismatch");
+        }
+        // 数值字段兼容读取（Int -> Byte/Char/Short/Int/Long，Double -> Float/Double）
+        if (emu.call(fnGetBoolField, envPtr, inst, fidFlag) !== 1) throw new Error("flag mismatch");
+        if (emu.call(fnGetByteField, envPtr, inst, fidN) !== 42) throw new Error("byte n mismatch");
+        if (emu.call(fnGetCharField, envPtr, inst, fidN) !== 42) throw new Error("char n mismatch");
+        if (emu.call(fnGetShortField, envPtr, inst, fidN) !== 42) throw new Error("short n mismatch");
+        if (emu.call(fnGetIntField, envPtr, inst, fidN) !== 42) throw new Error("int n mismatch");
+        if (emu.call(fnGetLongField, envPtr, inst, fidN) !== 42) throw new Error("long n mismatch");
+        if (emu.call(fnGetLongField, envPtr, inst, fidBig) !== 1700000000000) throw new Error("big mismatch");
+        const floatBits = emu.call(fnGetFloatField, envPtr, inst, fidRatio);
+        if (floatBits !== 0x3fc00000) throw new Error("float ratio bits mismatch: " + floatBits);
+        const doubleBits = emu.call(fnGetDoubleField, envPtr, inst, fidRatio);
+        if (doubleBits === 0) throw new Error("double ratio should be non-zero");
+
+        // 2. JS 方法 Hook 返回 string 且返回签名为 )[C 时自动转为 jcharArray
+        emu.jni.hookMethod("cas/g0", {
+            getCharsMethod() { return "Z9"; },
+            getStaticChars() { return "OK!"; },
+        });
+        const midGetC = emu.call(fnGetMethodID, envPtr, clsG0, ws("getCharsMethod"), ws("()[C"));
+        const resC = emu.call(fnCallObj, envPtr, inst, midGetC);
+        if (!resC || emu.call(fnGetArrayLength, envPtr, resC) !== 2 || emu.jni.getCharArray(resC) !== "Z9") {
+            throw new Error("instance ()[C method hook string auto-conversion failed");
+        }
+        const midStaticC = emu.call(fnGetStaticMethodID, envPtr, clsG0, ws("getStaticChars"), ws("()[C"));
+        const resSC = emu.call(fnCallStaticObj, envPtr, clsG0, midStaticC);
+        if (!resSC || emu.call(fnGetArrayLength, envPtr, resSC) !== 3 || emu.jni.getCharArray(resSC) !== "OK!") {
+            throw new Error("static ()[C method hook string auto-conversion failed");
+        }
+
+        // 3. ReleaseCharArrayElements(JNI_COMMIT=1) 只回写不释放，后续继续改写并最终 Release(0)
+        const elemPtr = emu.call(fnGetCharArrayElements, envPtr, gotC, 0);
+        if (!elemPtr) throw new Error("GetCharArrayElements returned NULL");
+        emu.mem.writeU16(elemPtr, 0x005a); // 'Z'
+        emu.call(fnReleaseCharArrayElements, envPtr, gotC, elemPtr, 1); // JNI_COMMIT
+        if (emu.jni.getCharArray(gotC) !== "ZB中") {
+            throw new Error("JNI_COMMIT did not write back: " + emu.jni.getCharArray(gotC));
+        }
+        emu.mem.writeU16(elemPtr + 2, 0x0059); // 'Y'
+        emu.call(fnReleaseCharArrayElements, envPtr, gotC, elemPtr, 0); // commit & free
+        if (emu.jni.getCharArray(gotC) !== "ZY中") {
+            throw new Error("post-JNI_COMMIT final release did not write back: " + emu.jni.getCharArray(gotC));
+        }
+
+        // 4. 数组类型校验（错对 [B 调 GetCharArrayElements -> NULL）与 Region 越界抛异常
+        if (emu.call(fnGetCharArrayElements, envPtr, gotRB, 0) !== 0) {
+            throw new Error("GetCharArrayElements on [B should return NULL");
+        }
+        const tmpBuf = emu.mem.alloc(64);
+        emu.call(fnGetCharArrayRegion, envPtr, gotC, 2, 5, tmpBuf);
+        if (emu.call(fnExceptionCheck, envPtr) !== 1) {
+            throw new Error("GetCharArrayRegion OOB should raise ArrayIndexOutOfBoundsException");
+        }
+        emu.call(fnExceptionClear, envPtr);
+        emu.call(fnSetCharArrayRegion, envPtr, gotC, 0xffffffff, 1, tmpBuf);
+        if (emu.call(fnExceptionCheck, envPtr) !== 1) {
+            throw new Error("SetCharArrayRegion negative start should raise ArrayIndexOutOfBoundsException");
+        }
+        emu.call(fnExceptionClear, envPtr);
+
+        // 5. [[C 精确类名 & Cloneable/Serializable 接口继承
+        const clsCharArr = emu.call(fnFindClass, envPtr, ws("[C"));
+        const clsCloneable = emu.call(fnFindClass, envPtr, ws("java/lang/Cloneable"));
+        const clsSerializable = emu.call(fnFindClass, envPtr, ws("java/io/Serializable"));
+        if (emu.call(fnIsInstanceOf, envPtr, gotC, clsCloneable) !== 1) {
+            throw new Error("[C should be instanceof Cloneable");
+        }
+        if (emu.call(fnIsAssignableFrom, envPtr, clsCharArr, clsSerializable) !== 1) {
+            throw new Error("[C should be assignable to Serializable");
+        }
+        const arr2d = emu.call(fnNewObjectArray, envPtr, 2, clsCharArr, 0);
+        const cls2d = emu.call(fnGetObjectClass, envPtr, arr2d);
+        const desc2d = emu.jni.describeObject(cls2d);
+        if (!desc2d || desc2d.className !== "[[C") {
+            throw new Error("expected [[C class name, got " + JSON.stringify(desc2d));
+        }
+
+        // 6. 内置 String.valueOf([CII) / copyValueOf / String.getChars / System.arraycopy / Arrays.* / clone()
+        const clsStr = emu.call(fnFindClass, envPtr, ws("java/lang/String"));
+        const midValOfSlice = emu.call(fnGetStaticMethodID, envPtr, clsStr, ws("valueOf"), ws("([CII)Ljava/lang/String;"));
+        const midCopyValOf = emu.call(fnGetStaticMethodID, envPtr, clsStr, ws("copyValueOf"), ws("([CII)Ljava/lang/String;"));
+        const s1 = emu.call(fnCallStaticObj, envPtr, clsStr, midValOfSlice, gotC, 1, 2);
+        const s2 = emu.call(fnCallStaticObj, envPtr, clsStr, midCopyValOf, gotC, 0, 2);
+        if (emu.jni.getString(s1) !== "Y中" || emu.jni.getString(s2) !== "ZY") {
+            throw new Error("String.valueOf/copyValueOf([CII) failed: " + emu.jni.getString(s1) + " / " + emu.jni.getString(s2));
+        }
+        const midStrGetChars = emu.call(fnGetMethodID, envPtr, clsStr, ws("getChars"), ws("(II[CI)V"));
+        const dstC = emu.jni.newCharArray("____");
+        const srcS = emu.jni.newString("hello");
+        emu.call(fnCallVoid, envPtr, srcS, midStrGetChars, 1, 4, dstC, 1);
+        if (emu.jni.getCharArray(dstC) !== "_ell") {
+            throw new Error("String.getChars failed: " + emu.jni.getCharArray(dstC));
+        }
+        const clsSys = emu.call(fnFindClass, envPtr, ws("java/lang/System"));
+        const midArrCopy = emu.call(fnGetStaticMethodID, envPtr, clsSys, ws("arraycopy"), ws("(Ljava/lang/Object;ILjava/lang/Object;II)V"));
+        emu.call(fnCallStaticVoid, envPtr, clsSys, midArrCopy, dstC, 1, dstC, 0, 3);
+        if (emu.jni.getCharArray(dstC) !== "elll") {
+            throw new Error("System.arraycopy overlapping self-copy failed: " + emu.jni.getCharArray(dstC));
+        }
+        const clsArrays = emu.call(fnFindClass, envPtr, ws("java/util/Arrays"));
+        const midCopyOf = emu.call(fnGetStaticMethodID, envPtr, clsArrays, ws("copyOf"), ws("([CI)[C"));
+        const midCopyOfRange = emu.call(fnGetStaticMethodID, envPtr, clsArrays, ws("copyOfRange"), ws("([CII)[C"));
+        const midEquals = emu.call(fnGetStaticMethodID, envPtr, clsArrays, ws("equals"), ws("([C[C)Z"));
+        const midFill = emu.call(fnGetStaticMethodID, envPtr, clsArrays, ws("fill"), ws("([CIIC)V"));
+        const copied = emu.call(fnCallStaticObj, envPtr, clsArrays, midCopyOf, gotC, 2);
+        const ranged = emu.call(fnCallStaticObj, envPtr, clsArrays, midCopyOfRange, gotC, 1, 3);
+        if (emu.jni.getCharArray(copied) !== "ZY" || emu.jni.getCharArray(ranged) !== "Y中") {
+            throw new Error("Arrays.copyOf/copyOfRange failed");
+        }
+        const midClone = emu.call(fnGetMethodID, envPtr, clsCharArr, ws("clone"), ws("()Ljava/lang/Object;"));
+        const cloned = emu.call(fnCallObj, envPtr, gotC, midClone);
+        if (!cloned || cloned === gotC) throw new Error("[C.clone() should return a distinct handle");
+        if (emu.call(fnCallStaticBool, envPtr, clsArrays, midEquals, gotC, cloned) !== 1) {
+            throw new Error("Arrays.equals should be true for clone");
+        }
+        emu.call(fnCallStaticVoid, envPtr, clsArrays, midFill, cloned, 0, 2, 0x0041); // 'A'
+        if (emu.jni.getCharArray(cloned) !== "AA中" || emu.jni.getCharArray(gotC) !== "ZY中") {
+            throw new Error("Arrays.fill or clone isolation failed");
+        }
+        if (emu.call(fnCallStaticBool, envPtr, clsArrays, midEquals, gotC, cloned) !== 0) {
+            throw new Error("Arrays.equals should be false after mutation");
+        }
+
+        // 7. Native NewByteArray + SetByteArrayRegion / GetByteArrayElements / Release(JNI_COMMIT / 0 / JNI_ABORT) -> jni.getBytes & describeObject
+        const nb1 = emu.call(fnNewByteArray, envPtr, 4);
+        const bBuf = emu.mem.alloc(16);
+        emu.mem.writeBytes(bBuf, new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+        emu.call(fnSetByteArrayRegion, envPtr, nb1, 0, 4, bBuf);
+        if (hex(emu.jni.getBytes(nb1)) !== "deadbeef") {
+            throw new Error("NewByteArray + SetByteArrayRegion -> getBytes mismatch: " + hex(emu.jni.getBytes(nb1)));
+        }
+        const descB = emu.jni.describeObject(nb1);
+        if (!descB || descB.className !== "[B" || descB.kind !== "byte[]") {
+            throw new Error("describeObject([B) mismatch: " + JSON.stringify(descB));
+        }
+        const bElemPtr = emu.call(fnGetByteArrayElements, envPtr, nb1, 0);
+        emu.mem.writeU8(bElemPtr + 0, 0x11);
+        emu.call(fnReleaseByteArrayElements, envPtr, nb1, bElemPtr, 1); // JNI_COMMIT
+        if (hex(emu.jni.getBytes(nb1)) !== "11adbeef") {
+            throw new Error("byte[] JNI_COMMIT failed: " + hex(emu.jni.getBytes(nb1)));
+        }
+        emu.mem.writeU8(bElemPtr + 1, 0x22);
+        emu.call(fnReleaseByteArrayElements, envPtr, nb1, bElemPtr, 2); // JNI_ABORT (discard & free)
+        if (hex(emu.jni.getBytes(nb1)) !== "11adbeef") {
+            throw new Error("byte[] JNI_ABORT should NOT write back: " + hex(emu.jni.getBytes(nb1)));
+        }
+        const bElemPtr2 = emu.call(fnGetByteArrayElements, envPtr, nb1, 0);
+        emu.mem.writeU8(bElemPtr2 + 2, 0x33);
+        emu.call(fnReleaseByteArrayElements, envPtr, nb1, bElemPtr2, 0); // commit & free
+        if (hex(emu.jni.getBytes(nb1)) !== "11ad33ef") {
+            throw new Error("byte[] Release(0) failed: " + hex(emu.jni.getBytes(nb1)));
+        }
+
+        // 8. GetCharArrayRegion / SetCharArrayRegion 正常路径 + 空边界 (start === len, len === 0 不抛异常)
+        const cBuf = emu.mem.alloc(16);
+        emu.call(fnGetCharArrayRegion, envPtr, gotC, 0, 3, cBuf);
+        if (emu.mem.readU16(cBuf) !== 0x005a || emu.mem.readU16(cBuf + 4) !== 0x4e2d) {
+            throw new Error("GetCharArrayRegion happy path mismatch");
+        }
+        emu.mem.writeU16(cBuf, 0x004b); // 'K'
+        emu.call(fnSetCharArrayRegion, envPtr, gotC, 0, 1, cBuf);
+        if (emu.jni.getCharArray(gotC) !== "KY中") {
+            throw new Error("SetCharArrayRegion happy path mismatch: " + emu.jni.getCharArray(gotC));
+        }
+        emu.call(fnGetCharArrayRegion, envPtr, gotC, 3, 0, cBuf);
+        emu.call(fnSetCharArrayRegion, envPtr, gotC, 3, 0, cBuf);
+        if (emu.call(fnExceptionCheck, envPtr) !== 0) {
+            throw new Error("empty region at start === arr_len should NOT throw");
+        }
+
+        // 9. String.valueOf([C) / copyValueOf([C) 单参数 & 负数/越界 3 参数返回 NULL；Arrays.fill 2 参数 & copyOfRange 越界 & Float NaN equals
+        const midValOf1 = emu.call(fnGetStaticMethodID, envPtr, clsStr, ws("valueOf"), ws("([C)Ljava/lang/String;"));
+        const midCopyValOf1 = emu.call(fnGetStaticMethodID, envPtr, clsStr, ws("copyValueOf"), ws("([C)Ljava/lang/String;"));
+        if (emu.jni.getString(emu.call(fnCallStaticObj, envPtr, clsStr, midValOf1, gotC)) !== "KY中") {
+            throw new Error("String.valueOf([C) 1-arg failed");
+        }
+        if (emu.jni.getString(emu.call(fnCallStaticObj, envPtr, clsStr, midCopyValOf1, gotC)) !== "KY中") {
+            throw new Error("String.copyValueOf([C) 1-arg failed");
+        }
+        if (emu.call(fnCallStaticObj, envPtr, clsStr, midValOfSlice, gotC, 0xffffffff, 1) !== 0) {
+            throw new Error("String.valueOf([CII) negative offset should return NULL");
+        }
+        if (emu.call(fnCallStaticObj, envPtr, clsStr, midCopyValOf, gotC, 2, 5) !== 0) {
+            throw new Error("String.copyValueOf([CII) OOB count should return NULL");
+        }
+        const midFillAll = emu.call(fnGetStaticMethodID, envPtr, clsArrays, ws("fill"), ws("([CC)V"));
+        emu.call(fnCallStaticVoid, envPtr, clsArrays, midFillAll, cloned, 0x0058); // 'X'
+        if (emu.jni.getCharArray(cloned) !== "XXX") {
+            throw new Error("Arrays.fill([CC)V 2-arg failed: " + emu.jni.getCharArray(cloned));
+        }
+        if (emu.call(fnCallStaticObj, envPtr, clsArrays, midCopyOfRange, gotC, 5, 6) !== 0) {
+            throw new Error("Arrays.copyOfRange with from > src_len should return NULL");
+        }
+        const fa1 = emu.call(fnNewFloatArray, envPtr, 1);
+        const fa2 = emu.call(fnNewFloatArray, envPtr, 1);
+        const fBuf = emu.mem.alloc(8);
+        emu.mem.writeU32(fBuf, 0x7fc00001); // NaN payload 1
+        emu.call(fnSetFloatArrayRegion, envPtr, fa1, 0, 1, fBuf);
+        emu.mem.writeU32(fBuf, 0x7fc00002); // NaN payload 2
+        emu.call(fnSetFloatArrayRegion, envPtr, fa2, 0, 1, fBuf);
+        const midFloatEq = emu.call(fnGetStaticMethodID, envPtr, clsArrays, ws("equals"), ws("([F[F)Z"));
+        if (emu.call(fnCallStaticBool, envPtr, clsArrays, midFloatEq, fa1, fa2) !== 1) {
+            throw new Error("Arrays.equals([F[F) should treat canonical NaNs as equal");
+        }
+
+        // 10. ObjectArray.clone() 保留 [[C 类名 + Hook 重入 describeObject(arr2d) 返回 [[C
+        const midObjClone = emu.call(fnGetMethodID, envPtr, cls2d, ws("clone"), ws("()Ljava/lang/Object;"));
+        const arr2dClone = emu.call(fnCallObj, envPtr, arr2d, midObjClone);
+        const cls2dClone = emu.call(fnGetObjectClass, envPtr, arr2dClone);
+        const desc2dClone = emu.jni.describeObject(cls2dClone);
+        if (!desc2dClone || desc2dClone.className !== "[[C") {
+            throw new Error("ObjectArray.clone() lost [[C class name: " + JSON.stringify(desc2dClone));
+        }
+        let reentrant2dClass = null;
+        emu.jni.hookMethod("cas/g0", {
+            inspect2d(_self, arg) {
+                const d = emu.jni.describeObject(arg);
+                reentrant2dClass = d ? d.className : null;
+                return null;
+            },
+        });
+        const midInspect2d = emu.call(fnGetMethodID, envPtr, clsG0, ws("inspect2d"), ws("([[C)Ljava/lang/Object;"));
+        emu.call(fnCallObj, envPtr, inst, midInspect2d, arr2d);
+        if (reentrant2dClass !== "[[C") {
+            throw new Error("reentrant describeObject(arr2d) expected [[C, got " + reentrant2dClass);
+        }
+
+        // 11. StaticField 数值宽化/强转 + BigInt 句柄/plain Array sig + 大 double & -0.0 + getter 异常透传 + DeleteLocalRef 级联回收
+        emu.jni.setStaticField("cas/g0", "sn", 65);
+        emu.jni.setStaticField("cas/g0", "sratio", 1.5);
+        emu.jni.setStaticField("cas/g0", "sflag", true);
+        emu.jni.setStaticField("cas/g0", "shandle", BigInt(gotC), "[C");
+        emu.jni.setStaticField("cas/g0", "sints", [7, 8, 9], "[I");
+        emu.jni.setStaticField("cas/g0", "sbytes", [0x10, 0x20], "[B");
+        emu.jni.setStaticField("cas/g0", "schars", [0x41, 0x42], "[C");
+        emu.jni.setStaticField("cas/g0", "slongs", [100n, 200n], "[J");
+
+        const sfFlag = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("sflag"), ws("Z"));
+        const sfN = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("sn"), ws("I"));
+        const sfRatio = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("sratio"), ws("D"));
+        const sfHandle = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("shandle"), ws("[C"));
+        const sfInts = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("sints"), ws("[I"));
+        const sfBytes = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("sbytes"), ws("[B"));
+        const sfChars = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("schars"), ws("[C"));
+        const sfLongs = emu.call(fnGetStaticFieldID, envPtr, clsG0, ws("slongs"), ws("[J"));
+
+        if (emu.call(fnGetStaticBoolField, envPtr, clsG0, sfFlag) !== 1) throw new Error("static bool mismatch");
+        if (emu.call(fnGetStaticByteField, envPtr, clsG0, sfN) !== 65) throw new Error("static byte mismatch");
+        if (emu.call(fnGetStaticCharField, envPtr, clsG0, sfN) !== 65) throw new Error("static char mismatch");
+        if (emu.call(fnGetStaticShortField, envPtr, clsG0, sfN) !== 65) throw new Error("static short mismatch");
+        if (emu.call(fnGetStaticIntField, envPtr, clsG0, sfN) !== 65) throw new Error("static int mismatch");
+        if (emu.call(fnGetStaticLongField, envPtr, clsG0, sfN) !== 65) throw new Error("static long mismatch");
+        if (emu.call(fnGetStaticFloatField, envPtr, clsG0, sfRatio) !== 0x3fc00000) throw new Error("static float mismatch");
+        if (emu.call(fnGetStaticDoubleField, envPtr, clsG0, sfRatio) === 0) throw new Error("static double mismatch");
+        if (emu.call(fnGetStaticObjField, envPtr, clsG0, sfHandle) !== gotC) throw new Error("static BigInt handle mismatch");
+        if (JSON.stringify(emu.jni.getIntArray(emu.call(fnGetStaticObjField, envPtr, clsG0, sfInts))) !== "[7,8,9]") {
+            throw new Error("static plain JS int[] coercion failed");
+        }
+        if (hex(emu.jni.getBytes(emu.call(fnGetStaticObjField, envPtr, clsG0, sfBytes))) !== "1020") {
+            throw new Error("static plain JS byte[] coercion failed");
+        }
+        if (emu.jni.getCharArray(emu.call(fnGetStaticObjField, envPtr, clsG0, sfChars)) !== "AB") {
+            throw new Error("static plain JS char[] coercion failed");
+        }
+        if (emu.call(fnGetArrayLength, envPtr, emu.call(fnGetStaticObjField, envPtr, clsG0, sfLongs)) !== 2) {
+            throw new Error("static plain JS long[] coercion failed");
+        }
+
+        // 大 double (1e20) 不被截断成 i64，-0.0 保留符号位
+        const numObj = emu.jni.newObject("cas/g0", { huge: 1e20, negZero: -0.0 });
+        const fidHuge = emu.call(fnGetFieldID, envPtr, clsG0, ws("huge"), ws("D"));
+        const fidNegZ = emu.call(fnGetFieldID, envPtr, clsG0, ws("negZero"), ws("D"));
+        const hugeBits = BigInt.asUintN(64, BigInt(emu.call(fnGetDoubleField, envPtr, numObj, fidHuge)));
+        const negZeroBits = BigInt.asUintN(64, BigInt(emu.call(fnGetDoubleField, envPtr, numObj, fidNegZ)));
+        // 1e20 IEEE 754 f64 = 0x4415af1d78b58c40, -0.0 = 0x8000000000000000
+        if (hugeBits === 0x43e0000000000000n || hugeBits === 0n) {
+            throw new Error("large double 1e20 was saturated/corrupted: 0x" + hugeBits.toString(16));
+        }
+        if (negZeroBits !== 0x8000000000000000n) {
+            throw new Error("-0.0 lost sign bit: 0x" + negZeroBits.toString(16));
+        }
+
+        // newObject 属性 getter 抛错必须透传，不得静默吞掉
+        const throwingFields = {};
+        Object.defineProperty(throwingFields, "boom", {
+            enumerable: true,
+            get() { throw new Error("getter_boom"); },
+        });
+        let getterThrew = false;
+        try {
+            emu.jni.newObject("cas/g0", throwingFields);
+        } catch (e) {
+            getterThrew = String(e).includes("getter_boom");
+        }
+        if (!getterThrew) {
+            throw new Error("newObject swallowed throwing property getter");
+        }
+
+        // DeleteLocalRef(childRef) 后仍受父容器可达性保活；随后 DeleteLocalRef(ephem) 级联回收（无 GlobalRef 泄漏）
+        const ephem = emu.jni.newObject("cas/g0", { childStr: "ephemeral_child" });
+        const fidChild = emu.call(fnGetFieldID, envPtr, clsG0, ws("childStr"), ws("Ljava/lang/String;"));
+        const childRef = emu.call(fnGetObjField, envPtr, ephem, fidChild);
+        if (emu.jni.getString(childRef) !== "ephemeral_child") {
+            throw new Error("ephemeral child string missing before delete");
+        }
+        // 释放 GetObjectField 返回的新 LocalRef：子对象仍被 ephem.fields 引用，必须存活
+        emu.call(fnDeleteLocalRef, envPtr, childRef);
+        if (emu.jni.getString(childRef) !== "ephemeral_child") {
+            throw new Error("child string should stay alive while held by parent container");
+        }
+        // 释放父对象：级联回收父与子（验证无 GlobalRef 泄漏）
+        emu.call(fnDeleteLocalRef, envPtr, ephem);
+        if (emu.jni.describeObject(ephem) !== null) {
+            throw new Error("ephemeral parent should be reclaimed after DeleteLocalRef");
+        }
+        if (emu.jni.describeObject(childRef) !== null) {
+            throw new Error("auto-allocated child string leaked GlobalRef after parent DeleteLocalRef");
+        }
+    "#;
+
+    JsRunner::run_source_with_args(script, &[])
+        .expect("newObject fields and [C char[] JNI semantics test failed");
+}
+

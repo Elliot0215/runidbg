@@ -124,7 +124,7 @@ pub enum ReplayEvent {
         insn: u64,
         seq: u64,
         ret: JValue,
-        delta: ObjectTableDelta,
+        delta: Box<ObjectTableDelta>,
     },
     /// 外部 Hook / Syscall 产生的 Guest 内存写副作用
     ExternalMemWrite {
@@ -1479,6 +1479,16 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.u8(u8::from(c.vfs.boot_clock_explicit));
         w.u64(c.vfs.real_clock_advance_ns);
     }
+    // 15. 可选尾部扩展块（魔数 "OACN" = 0x4F41_434E，仅在存在类型化 ObjectArray 类名如 `[[C` 时写入）：
+    //     持久化 `ObjectTable::array_class_names`，完全向后兼容旧版 .rtape
+    if !c.jni.objects.array_class_names.is_empty() {
+        w.u32(0x4F41_434E);
+        w.len_u32(c.jni.objects.array_class_names.len())?;
+        for (id, cls) in &c.jni.objects.array_class_names {
+            w.u64(*id);
+            w.str(cls)?;
+        }
+    }
     Ok(())
 }
 
@@ -2057,6 +2067,8 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     let mut seen_bclk = false;
     let mut seen_nclk = false;
     let mut seen_xclk = false;
+    let mut seen_oacn = false;
+    let mut oacn_entries: Vec<(u64, String)> = Vec::new();
     while r.remaining() > 0 {
         let tag = r.u32()?;
         match tag {
@@ -2156,12 +2168,25 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
                 vfs.boot_clock_explicit = (flags & 1) != 0;
                 vfs.real_clock_advance_ns = r.u64()?;
             }
+            0x4F41_434E if !seen_oacn => {
+                seen_oacn = true;
+                let (cnt, cap) = r.read_count(12)?;
+                oacn_entries.reserve(cap);
+                for _ in 0..cnt {
+                    oacn_entries.push((r.u64()?, r.str()?));
+                }
+            }
             other => {
                 return Err(EmuError::Backend(format!(
                     "无效或重复的 checkpoint 尾部扩展块魔数: 0x{other:08x}"
                 )));
             }
         }
+    }
+
+    let mut jni = jni;
+    if seen_oacn {
+        jni.objects.array_class_names = oacn_entries;
     }
 
     Ok(TapeCheckpointChunk {
@@ -2686,6 +2711,7 @@ fn decode_object_table(r: &mut BinReader<'_>) -> EmuResult<ObjectTableRaw> {
         global_refs,
         class_cache,
         local_frames,
+        array_class_names: Vec::new(),
     })
 }
 
@@ -3120,19 +3146,31 @@ fn encode_event_log(out: &mut Vec<u8>, log: &TapeEventLog) -> EmuResult<()> {
                     w.str(name)?;
                     w.u64(r.0);
                 }
-                match &delta.local_frames {
-                    Some(frames) => {
-                        w.u8(1);
-                        w.len_u32(frames.len())?;
-                        for frame in frames {
-                            w.len_u32(frame.len())?;
-                            for &(id, cnt) in frame {
-                                w.u64(id);
-                                w.len_u32(cnt)?;
-                            }
+                let has_oacn_delta = !delta.upserted_array_class_names.is_empty()
+                    || !delta.removed_array_class_names.is_empty();
+                let flags = u8::from(delta.local_frames.is_some())
+                    | if has_oacn_delta { 2 } else { 0 };
+                w.u8(flags);
+                if let Some(frames) = &delta.local_frames {
+                    w.len_u32(frames.len())?;
+                    for frame in frames {
+                        w.len_u32(frame.len())?;
+                        for &(id, cnt) in frame {
+                            w.u64(id);
+                            w.len_u32(cnt)?;
                         }
                     }
-                    None => w.u8(0),
+                }
+                if has_oacn_delta {
+                    w.len_u32(delta.upserted_array_class_names.len())?;
+                    for (id, cls) in &delta.upserted_array_class_names {
+                        w.u64(*id);
+                        w.str(cls)?;
+                    }
+                    w.len_u32(delta.removed_array_class_names.len())?;
+                    for &id in &delta.removed_array_class_names {
+                        w.u64(id);
+                    }
                 }
             }
             ReplayEvent::ExternalMemWrite { .. } => {
@@ -3235,36 +3273,52 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
                 for _ in 0..cc_len {
                     added_class_cache.push((r.str()?, JObjectRef(r.u64()?)));
                 }
-                let local_frames = match r.u8()? {
-                    0 => None,
-                    1 => {
-                        let (lf_len, lf_cap) = r.read_count(4)?;
-                        let mut frames = Vec::with_capacity(lf_cap);
-                        for _ in 0..lf_len {
-                            let (ent_len, ent_cap) = r.read_count(12)?;
-                            let mut entries = Vec::with_capacity(ent_cap);
-                            for _ in 0..ent_len {
-                                let id = r.u64()?;
-                                let cnt = r.u32()? as usize;
-                                if cnt > 0 {
-                                    entries.push((id, cnt));
-                                }
+                let lf_flags = r.u8()?;
+                if (lf_flags & !0x03) != 0 {
+                    return Err(EmuError::Backend(format!(
+                        "非法的 ObjectTableDelta local_frames 标记: {lf_flags}"
+                    )));
+                }
+                let local_frames = if (lf_flags & 0x01) != 0 {
+                    let (lf_len, lf_cap) = r.read_count(4)?;
+                    let mut frames = Vec::with_capacity(lf_cap);
+                    for _ in 0..lf_len {
+                        let (ent_len, ent_cap) = r.read_count(12)?;
+                        let mut entries = Vec::with_capacity(ent_cap);
+                        for _ in 0..ent_len {
+                            let id = r.u64()?;
+                            let cnt = r.u32()? as usize;
+                            if cnt > 0 {
+                                entries.push((id, cnt));
                             }
-                            frames.push(entries);
                         }
-                        Some(frames)
+                        frames.push(entries);
                     }
-                    other => {
-                        return Err(EmuError::Backend(format!(
-                            "非法的 ObjectTableDelta local_frames 标记: {other}"
-                        )))
-                    }
+                    Some(frames)
+                } else {
+                    None
                 };
+                let (upserted_array_class_names, removed_array_class_names) =
+                    if (lf_flags & 0x02) != 0 {
+                        let (ua_len, ua_cap) = r.read_count(12)?;
+                        let mut up_acn = Vec::with_capacity(ua_cap);
+                        for _ in 0..ua_len {
+                            up_acn.push((r.u64()?, r.str()?));
+                        }
+                        let (ra_len, ra_cap) = r.read_count(8)?;
+                        let mut rm_acn = Vec::with_capacity(ra_cap);
+                        for _ in 0..ra_len {
+                            rm_acn.push(r.u64()?);
+                        }
+                        (up_acn, rm_acn)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                 ReplayEvent::JniCallback {
                     insn,
                     seq,
                     ret,
-                    delta: ObjectTableDelta {
+                    delta: Box::new(ObjectTableDelta {
                         next_handle,
                         upserted_objects,
                         removed_objects,
@@ -3273,7 +3327,9 @@ fn decode_event_log(r: &mut BinReader<'_>) -> EmuResult<TapeEventLog> {
                         updated_global_refs,
                         added_class_cache,
                         local_frames,
-                    },
+                        upserted_array_class_names,
+                        removed_array_class_names,
+                    }),
                 }
             }
             3 => {

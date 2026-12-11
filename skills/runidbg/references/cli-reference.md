@@ -1,4 +1,4 @@
-# runidbg v0.6.3 Offline CLI & MCP Reference
+# runidbg v0.7.0 Offline CLI & MCP Reference
 
 All offline subcommands read both raw `<trace.idx|.trace>` (+ sibling `.ext` / `.modules`) and single-file compressed `.rtrace` archives transparently. Most analysis subcommands support `--json` for scriptable / AI-agent pipelines.
 
@@ -119,14 +119,15 @@ runidbg-cli asm "paciasp; ubfx x0, x1, #4, #8; autiasp; ret" --pc 0x40001000
 runidbg-cli export-ida run.rtrace --out ida_cov.py
 runidbg-cli export-bn  run.rtrace --out bn_cov.py
 
-# Embedded interactive Web UI & GDB RSP server
+# Embedded interactive Web UI, native macOS Trace Inspector, & GDB RSP server
 runidbg-cli ui run.rtrace --listen 127.0.0.1:8088 --open
+./scripts/build-macos-gui.sh release && open dist/RunidbgInspector.app --args run.rtrace
 runidbg-cli debug --tape sign_tt.rtape --checkpoint after_init --listen 127.0.0.1:1234
 ```
 
 ---
 
-## 6. MCP Server (41 Tools for Direct AI Agent Control)
+## 6. MCP Server (45 Tools for Direct AI Agent Control)
 
 Start via stdio or Streamable HTTP:
 ```bash
@@ -135,6 +136,7 @@ runidbg-cli mcp --http 127.0.0.1:8090 --cwd .
 ```
 Tool groups:
 - **Lifecycle & Execution**: `emu_create`, `emu_load`, `emu_jni_onload`, `emu_exports`, `emu_call`, `emu_eval_js`
+- **Virtual Clock & macOS GUI Co-Pilot**: `emu_set_time`, `emu_get_time`, `gui_get_context`, `gui_annotate`
 - **DEX & JNI**: `emu_load_dex`, `emu_dex_class_info`, `emu_jni_set_field`, `emu_jni_call_native`
 - **Inspection & Assembler**: `emu_regs`, `emu_mem_read`, `emu_mem_scan`, `emu_disasm`, `emu_asm`
 - **Offline Trace Analysis**: `emu_trace_call`, `trace_inspect`, `trace_strings`, `trace_funcs`, `trace_calltree`, `trace_crypto_scan`, `trace_taint`, `trace_decompile`, `trace_mem`, `trace_query`, `trace_diff`, `trace_vm_analyze`, `emu_hook_capture`

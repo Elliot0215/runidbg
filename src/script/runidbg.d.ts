@@ -143,6 +143,7 @@ interface RegisteredNativeInfo {
 interface UnhandledJniInfo {
   kind: string;
   className: string;
+  thisObj: number;
   name: string;
   sig: string;
   isStatic: boolean;
@@ -389,9 +390,9 @@ interface JniNamespace {
    * - 优先级：精确签名专属 Hook > 无签名专属 Hook > 声明类专属 Hook > 通用 Hook > 内置模型 > `onUnhandled`。
    */
   hook(className: string, methods: Record<string, (...args: any[]) => any>): void;
-  /** 显式注册**字段专属** Hook（支持 `"g"` 或 `"g:[C"`，绝不劫持同名方法） */
+  /** 显式注册**字段专属** Hook（支持 `"g"` 或 `"g:[C"`，绝不劫持同名方法；`[C` 字段返回 JS 字符串会自动转 `jcharArray`） */
   hookField(className: string, fields: Record<string, (...args: any[]) => any>): void;
-  /** 显式注册**方法专属** Hook（支持 `"g"` 或 `"g()Lcas/c0;"` 精确重载签名，绝不劫持同名字段） */
+  /** 显式注册**方法专属** Hook（支持 `"g"` 或 `"g()Lcas/c0;"` 精确重载签名，绝不劫持同名字段；返回签名为 `)[C` 时返回 JS 字符串会自动转 `jcharArray`） */
   hookMethod(className: string, methods: Record<string, (...args: any[]) => any>): void;
   /** 列出全部已注册的 JNI Hook（含类别 `field`/`method`/`any` 与签名，便于排查命中问题） */
   listHooks(): JniRegisteredHookInfo[];
@@ -424,6 +425,12 @@ interface JniNamespace {
   newIntArray(input: Int32Array | number[]): number;
   /** 创建 `[J` (`jlongArray`) 对象 */
   newLongArray(input: BigInt64Array | Array<number | bigint>): number;
+  /**
+   * 创建自定义 Java 对象实例并可选预置实例字段（`fields` 支持 JNI 对象句柄、`string`、
+   * `Uint8Array`/`Uint16Array`/`Int32Array`/`BigInt64Array`、`number`、`boolean`、`bigint`；
+   * 写入的字段可被原生 `GetObjectField`/`Get*Field` 直接读取并随父对象自动级联回收；
+   * 如需传普通 JS `Array` 或指定精确 JNI 签名如 `"[C"`，请配合 `setField(obj, name, val, sig)`）。
+   */
   newObject(className: string, fields?: Record<string, unknown>): number;
   newStringArray(items: string[]): number;
   getStringArray(ref: number | bigint): Array<string | null> | null;

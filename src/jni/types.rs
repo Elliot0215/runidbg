@@ -6,6 +6,8 @@ pub const JNI_ERR: i32 = -1;
 pub const JNI_VERSION_1_6: i32 = 0x0001_0006;
 pub const JNI_FALSE: u64 = 0;
 pub const JNI_TRUE: u64 = 1;
+/// Release*ArrayElements 模式：只回写不释放缓冲
+pub const JNI_COMMIT: i32 = 1;
 /// Release*ArrayElements 模式：释放缓冲但不回写
 pub const JNI_ABORT: i32 = 2;
 
@@ -73,6 +75,103 @@ impl JValue {
         match *self {
             Self::Long(v) => Some(v),
             Self::Int(v) => Some(i64::from(v)),
+            _ => None,
+        }
+    }
+
+    /// 宽松读取数值字段（兼容 JS `newObject`/`setField` 未显式指定签名时的数字写入；绝不把 `Object` 强转为原始值）
+    pub fn as_boolean_coerced(&self) -> Option<bool> {
+        match *self {
+            Self::Boolean(b) => Some(b),
+            Self::Byte(v) => Some(v != 0),
+            Self::Char(v) => Some(v != 0),
+            Self::Short(v) => Some(v != 0),
+            Self::Int(v) => Some(v != 0),
+            Self::Long(v) => Some(v != 0),
+            _ => None,
+        }
+    }
+
+    pub fn as_byte_coerced(&self) -> Option<i8> {
+        match *self {
+            Self::Byte(v) => Some(v),
+            Self::Char(v) => Some(v as i8),
+            Self::Short(v) => Some(v as i8),
+            Self::Int(v) => Some(v as i8),
+            Self::Long(v) => Some(v as i8),
+            Self::Boolean(b) => Some(i8::from(b)),
+            _ => None,
+        }
+    }
+
+    pub fn as_char_coerced(&self) -> Option<u16> {
+        match *self {
+            Self::Char(v) => Some(v),
+            Self::Byte(v) => Some(v as i16 as u16),
+            Self::Short(v) => Some(v as u16),
+            Self::Int(v) => Some(v as u16),
+            Self::Long(v) => Some(v as u16),
+            _ => None,
+        }
+    }
+
+    pub fn as_short_coerced(&self) -> Option<i16> {
+        match *self {
+            Self::Short(v) => Some(v),
+            Self::Byte(v) => Some(i16::from(v)),
+            Self::Char(v) => Some(v as i16),
+            Self::Int(v) => Some(v as i16),
+            Self::Long(v) => Some(v as i16),
+            _ => None,
+        }
+    }
+
+    pub fn as_int_coerced(&self) -> Option<i32> {
+        match *self {
+            Self::Int(v) => Some(v),
+            Self::Boolean(b) => Some(i32::from(b)),
+            Self::Byte(v) => Some(i32::from(v)),
+            Self::Char(v) => Some(i32::from(v)),
+            Self::Short(v) => Some(i32::from(v)),
+            Self::Long(v) => Some(v as i32),
+            _ => None,
+        }
+    }
+
+    pub fn as_long_coerced(&self) -> Option<i64> {
+        match *self {
+            Self::Long(v) => Some(v),
+            Self::Int(v) => Some(i64::from(v)),
+            Self::Short(v) => Some(i64::from(v)),
+            Self::Char(v) => Some(i64::from(v)),
+            Self::Byte(v) => Some(i64::from(v)),
+            Self::Boolean(b) => Some(i64::from(b)),
+            _ => None,
+        }
+    }
+
+    pub fn as_float_coerced(&self) -> Option<f32> {
+        match *self {
+            Self::Float(v) => Some(v),
+            Self::Double(v) => Some(v as f32),
+            Self::Int(v) => Some(v as f32),
+            Self::Long(v) => Some(v as f32),
+            Self::Short(v) => Some(f32::from(v)),
+            Self::Char(v) => Some(f32::from(v)),
+            Self::Byte(v) => Some(f32::from(v)),
+            _ => None,
+        }
+    }
+
+    pub fn as_double_coerced(&self) -> Option<f64> {
+        match *self {
+            Self::Double(v) => Some(v),
+            Self::Float(v) => Some(f64::from(v)),
+            Self::Int(v) => Some(f64::from(v)),
+            Self::Long(v) => Some(v as f64),
+            Self::Short(v) => Some(f64::from(v)),
+            Self::Char(v) => Some(f64::from(v)),
+            Self::Byte(v) => Some(f64::from(v)),
             _ => None,
         }
     }
@@ -221,6 +320,21 @@ impl JObject {
         }
     }
 
+    /// 校验对象是否匹配指定的基础数组槽位序号（0=Z, 1=B, 2=C, 3=S, 4=I, 5=J, 6=F, 7=D）
+    pub fn matches_primitive_kind(&self, kind_idx: usize) -> bool {
+        matches!(
+            (self, kind_idx),
+            (Self::BooleanArray(_), 0)
+                | (Self::ByteArray(_), 1)
+                | (Self::CharArray(_), 2)
+                | (Self::ShortArray(_), 3)
+                | (Self::IntArray(_), 4)
+                | (Self::LongArray(_), 5)
+                | (Self::FloatArray(_), 6)
+                | (Self::DoubleArray(_), 7)
+        )
+    }
+
     /// 将任意基础类型数组序列化为小端字节数组（供 `Get*ArrayElements` / `Get*ArrayRegion` 共用）
     pub fn to_primitive_bytes(&self) -> Option<Vec<u8>> {
         match self {
@@ -335,6 +449,8 @@ pub struct ObjectTable {
     class_cache: HashMap<String, JObjectRef>,
     /// `PushLocalFrame` / `PopLocalFrame` 每帧局部引用账本（记录该帧内新建或 retain 的 `(handle, count)`）
     local_frames: Vec<HashMap<u64, usize>>,
+    /// 保留通过 `NewObjectArray(len, elemClass, init)` 创建的对象数组精确类名（如 `[[C`、`[Ljava/lang/String;`）
+    array_class_names: HashMap<u64, String>,
 }
 
 impl JObject {
@@ -383,6 +499,7 @@ impl ObjectTable {
             global_refs: HashMap::new(),
             class_cache: HashMap::new(),
             local_frames: Vec::new(),
+            array_class_names: HashMap::new(),
         }
     }
 
@@ -478,6 +595,7 @@ impl ObjectTable {
                 if self.is_referenced_by_container(JObjectRef(h)) {
                     next_pending.push(h);
                 } else if let Some(obj) = self.objects.remove(&h) {
+                    self.array_class_names.remove(&h);
                     removed += 1;
                     progress = true;
                     Self::collect_child_refs(&obj, &mut next_pending);
@@ -489,6 +607,16 @@ impl ObjectTable {
             pending = next_pending;
         }
         removed
+    }
+
+    /// 若给定句柄已无 LocalRef / GlobalRef / 容器引用，立即触发级联回收
+    pub(crate) fn reclaim_if_unreachable(&mut self, r: JObjectRef) {
+        if !r.is_null()
+            && !self.local_refs.contains_key(&r.0)
+            && !self.global_refs.contains_key(&r.0)
+        {
+            self.reclaim_unreachable(vec![r.0]);
+        }
     }
 
     /// 分配一个 LocalRef 句柄（初始局部引用计数 = 1）
@@ -539,6 +667,47 @@ impl ObjectTable {
     /// 便捷创建 `jlongArray` (`[J`) LocalRef
     pub fn add_long_array(&mut self, longs: impl Into<Vec<i64>>) -> JObjectRef {
         self.add_local(JObject::LongArray(longs.into()))
+    }
+
+    /// 便捷创建带元素类型信息的 `jobjectArray`（如 `elem_class = "[C"` -> `"[[C"`，`java/lang/String` -> `"[Ljava/lang/String;"`）
+    pub fn add_object_array_with_class(
+        &mut self,
+        elem_class: &str,
+        elems: Vec<JObjectRef>,
+    ) -> JObjectRef {
+        let r = self.add_local(JObject::ObjectArray(elems));
+        let norm = elem_class.replace('.', "/");
+        if !norm.is_empty() && norm != "<unknown>" && norm != "java/lang/Object" {
+            let arr_cls = if norm.starts_with('[') {
+                format!("[{norm}")
+            } else {
+                format!("[L{norm};")
+            };
+            self.array_class_names.insert(r.0, arr_cls);
+        }
+        r
+    }
+
+    /// 返回对象精确类名（优先返回 `NewObjectArray` 记录的多维/类型化数组类名如 `[[C`）
+    pub fn object_class_name(&self, r: JObjectRef) -> Option<&str> {
+        if r.is_null() {
+            return None;
+        }
+        let obj = self.objects.get(&r.0)?;
+        if let Some(cls) = self.array_class_names.get(&r.0) {
+            return Some(cls.as_str());
+        }
+        Some(obj.class_name())
+    }
+
+    /// 复制某个对象数组的类型元数据（用于 `Object.clone()`）
+    pub fn copy_array_class_name(&mut self, src: JObjectRef, dst: JObjectRef) {
+        if dst.is_null() || !self.objects.contains_key(&dst.0) {
+            return;
+        }
+        if let Some(cls) = self.array_class_names.get(&src.0).cloned() {
+            self.array_class_names.insert(dst.0, cls);
+        }
     }
 
     /// 查找或缓存 `jclass` 句柄（类名统一归一化为斜杠格式，如 `com/test/Native`）
@@ -708,6 +877,11 @@ impl ObjectTable {
                 .iter()
                 .map(|f| f.iter().map(|(&k, &v)| (k, v)).collect())
                 .collect(),
+            array_class_names: self
+                .array_class_names
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
         }
     }
 
@@ -722,9 +896,15 @@ impl ObjectTable {
             .into_iter()
             .map(|entries| entries.into_iter().filter(|&(_, cnt)| cnt > 0).collect())
             .collect();
+        let objects: HashMap<u64, JObject> = raw.objects.into_iter().collect();
+        let array_class_names = raw
+            .array_class_names
+            .into_iter()
+            .filter(|(id, _)| objects.contains_key(id))
+            .collect();
         Self {
             next_handle: raw.next_handle,
-            objects: raw.objects.into_iter().collect(),
+            objects,
             local_refs,
             global_refs: raw
                 .global_refs
@@ -733,6 +913,7 @@ impl ObjectTable {
                 .collect(),
             class_cache: raw.class_cache.into_iter().collect(),
             local_frames,
+            array_class_names,
         }
     }
 
@@ -795,6 +976,18 @@ impl ObjectTable {
                 .map(|f| f.iter().map(|(&k, &v)| (k, v)).collect())
                 .collect()
         });
+        let mut upserted_array_class_names = Vec::new();
+        for (&id, cls) in &self.array_class_names {
+            if before.array_class_names.get(&id) != Some(cls) {
+                upserted_array_class_names.push((id, cls.clone()));
+            }
+        }
+        let mut removed_array_class_names = Vec::new();
+        for &id in before.array_class_names.keys() {
+            if !self.array_class_names.contains_key(&id) {
+                removed_array_class_names.push(id);
+            }
+        }
         ObjectTableDelta {
             next_handle: self.next_handle,
             upserted_objects,
@@ -804,6 +997,8 @@ impl ObjectTable {
             updated_global_refs,
             added_class_cache,
             local_frames,
+            upserted_array_class_names,
+            removed_array_class_names,
         }
     }
 
@@ -812,9 +1007,18 @@ impl ObjectTable {
         self.next_handle = delta.next_handle;
         for &id in &delta.removed_objects {
             self.objects.remove(&id);
+            self.array_class_names.remove(&id);
         }
         for (id, obj) in &delta.upserted_objects {
             self.objects.insert(*id, obj.clone());
+        }
+        for &id in &delta.removed_array_class_names {
+            self.array_class_names.remove(&id);
+        }
+        for (id, cls) in &delta.upserted_array_class_names {
+            if self.objects.contains_key(id) {
+                self.array_class_names.insert(*id, cls.clone());
+            }
         }
         for &id in &delta.removed_local_refs {
             if let Some(cnt) = self.local_refs.get_mut(&id) {
@@ -858,6 +1062,8 @@ pub struct ObjectTableDelta {
     pub updated_global_refs: Vec<(u64, usize)>,
     pub added_class_cache: Vec<(String, JObjectRef)>,
     pub local_frames: Option<Vec<Vec<(u64, usize)>>>,
+    pub upserted_array_class_names: Vec<(u64, String)>,
+    pub removed_array_class_names: Vec<u64>,
 }
 
 /// `ObjectTable` 原始可序列化表示（供 `.rtape` 磁带使用）
@@ -869,4 +1075,5 @@ pub(crate) struct ObjectTableRaw {
     pub global_refs: Vec<(u64, usize)>,
     pub class_cache: Vec<(String, JObjectRef)>,
     pub local_frames: Vec<Vec<(u64, usize)>>,
+    pub array_class_names: Vec<(u64, String)>,
 }

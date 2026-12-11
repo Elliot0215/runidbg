@@ -313,7 +313,7 @@ impl EventLogBus {
                 insn,
                 seq,
                 ret,
-                delta,
+                delta: Box::new(delta),
             });
         }
     }
@@ -326,7 +326,7 @@ impl EventLogBus {
         }
         let idx = g.replay_cursor;
         if let Some(ReplayEvent::JniCallback { ret, delta, .. }) = g.replay_events().get(idx) {
-            let out = (*ret, delta.clone());
+            let out = (*ret, (**delta).clone());
             g.replay_cursor = idx + 1;
             return Some(out);
         }

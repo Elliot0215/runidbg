@@ -395,29 +395,16 @@ fn get_tt_mut<'a>(
         .ok_or_else(|| throw_err(ctx, "无效或已关闭的 ttId"))
 }
 
-fn js_val_to_jvalue(v: &Value<'_>) -> JValue {
-    if let Some(b) = v.as_bool() {
-        JValue::Boolean(b)
-    } else if let Some(i) = v.as_int() {
-        JValue::Int(i)
-    } else if let Some(n) = v.as_number() {
-        JValue::Double(n)
-    } else if let Some(bi) = v.as_big_int() {
-        JValue::Long(bi.clone().to_i64().unwrap_or(0))
-    } else {
-        JValue::Object(JObjectRef::NULL)
-    }
-}
-
 fn js_field_val_to_jvalue<'js>(
+    ctx: &Ctx<'js>,
     val: Value<'js>,
     sig_str: &str,
     objects: &mut crate::jni::ObjectTable,
-) -> rquickjs::Result<JValue> {
+) -> rquickjs::Result<(JValue, bool)> {
     if val.is_null() || val.is_undefined() {
-        Ok(JValue::Object(JObjectRef::NULL))
+        Ok((JValue::Object(JObjectRef::NULL), false))
     } else if let Some(b) = val.as_bool() {
-        Ok(JValue::Boolean(b))
+        Ok((JValue::Boolean(b), false))
     } else if let Some(s) = val.as_string() {
         let rust_s = s.to_string()?;
         let r = if sig_str == "[C" {
@@ -425,10 +412,10 @@ fn js_field_val_to_jvalue<'js>(
         } else {
             objects.add_string(rust_s)
         };
-        Ok(JValue::Object(r))
+        Ok((JValue::Object(r), true))
     } else if let Ok(ta) = TypedArray::<u8>::from_value(val.clone()) {
         let r = objects.add_byte_array(ta.as_bytes().unwrap_or(&[]).to_vec());
-        Ok(JValue::Object(r))
+        Ok((JValue::Object(r), true))
     } else if let Ok(ta) = TypedArray::<u16>::from_value(val.clone()) {
         let chars: Vec<u16> = ta
             .as_bytes()
@@ -439,7 +426,7 @@ fn js_field_val_to_jvalue<'js>(
             .map(|&c| u16::from_le_bytes(c))
             .collect();
         let r = objects.add_char_array(chars);
-        Ok(JValue::Object(r))
+        Ok((JValue::Object(r), true))
     } else if let Ok(ta) = TypedArray::<i32>::from_value(val.clone()) {
         let ints: Vec<i32> = ta
             .as_bytes()
@@ -450,7 +437,7 @@ fn js_field_val_to_jvalue<'js>(
             .map(|&c| i32::from_le_bytes(c))
             .collect();
         let r = objects.add_int_array(ints);
-        Ok(JValue::Object(r))
+        Ok((JValue::Object(r), true))
     } else if let Ok(ta) = TypedArray::<i64>::from_value(val.clone()) {
         let longs: Vec<i64> = ta
             .as_bytes()
@@ -461,12 +448,170 @@ fn js_field_val_to_jvalue<'js>(
             .map(|&c| i64::from_le_bytes(c))
             .collect();
         let r = objects.add_long_array(longs);
-        Ok(JValue::Object(r))
+        Ok((JValue::Object(r), true))
+    } else if let Some(arr) = val.as_array() {
+        let len = arr.len();
+        let r = match sig_str {
+            "[Z" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    let b = elem
+                        .as_bool()
+                        .or_else(|| elem.as_number().map(|n| n != 0.0 && !n.is_nan()))
+                        .unwrap_or(false);
+                    out.push(u8::from(b));
+                }
+                objects.add_local(JObject::BooleanArray(out))
+            }
+            "[B" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    let n = elem.as_number().unwrap_or(0.0);
+                    out.push((n as i32) as u8);
+                }
+                objects.add_byte_array(out)
+            }
+            "[C" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    if let Some(s) = elem.as_string() {
+                        let rs = s.to_string()?;
+                        out.push(rs.encode_utf16().next().unwrap_or(0));
+                    } else {
+                        let n = elem.as_number().unwrap_or(0.0);
+                        out.push((n as i32) as u16);
+                    }
+                }
+                objects.add_char_array(out)
+            }
+            "[S" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    out.push((elem.as_number().unwrap_or(0.0) as i32) as i16);
+                }
+                objects.add_local(JObject::ShortArray(out))
+            }
+            "[I" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    out.push(elem.as_number().unwrap_or(0.0) as i32);
+                }
+                objects.add_int_array(out)
+            }
+            "[J" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    let v = if let Some(bi) = elem.as_big_int() {
+                        bi.clone().to_i64().unwrap_or(0)
+                    } else {
+                        elem.as_number().unwrap_or(0.0) as i64
+                    };
+                    out.push(v);
+                }
+                objects.add_long_array(out)
+            }
+            "[F" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    out.push(elem.as_number().unwrap_or(0.0) as f32);
+                }
+                objects.add_local(JObject::FloatArray(out))
+            }
+            "[D" => {
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let elem: Value<'js> = arr.get(i)?;
+                    out.push(elem.as_number().unwrap_or(0.0));
+                }
+                objects.add_local(JObject::DoubleArray(out))
+            }
+            s if s.starts_with('[') => {
+                let elem_sig = &s[1..];
+                let elem_cls = if elem_sig.starts_with('L') && elem_sig.ends_with(';') {
+                    &elem_sig[1..elem_sig.len() - 1]
+                } else {
+                    elem_sig
+                };
+                let mut refs = Vec::with_capacity(len);
+                let mut fresh_elems = Vec::new();
+                for i in 0..len {
+                    let elem: Value<'js> = match arr.get(i) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            for er in fresh_elems {
+                                objects.delete_local(er);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if elem.is_null() || elem.is_undefined() {
+                        refs.push(JObjectRef::NULL);
+                    } else if let Some(es) = elem.as_string() {
+                        let rs = match es.to_string() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                for er in fresh_elems {
+                                    objects.delete_local(er);
+                                }
+                                return Err(e);
+                            }
+                        };
+                        let er = if elem_sig == "[C" {
+                            objects.add_char_array(rs.encode_utf16().collect::<Vec<u16>>())
+                        } else {
+                            objects.add_string(rs)
+                        };
+                        fresh_elems.push(er);
+                        refs.push(er);
+                    } else if let Some(bi) = elem.as_big_int() {
+                        refs.push(JObjectRef(bi.clone().to_i64().unwrap_or(0) as u64));
+                    } else if let Some(n) = elem.as_number() {
+                        refs.push(JObjectRef(if n.is_finite() && n >= 0.0 {
+                            n as u64
+                        } else {
+                            0
+                        }));
+                    } else {
+                        for er in fresh_elems {
+                            objects.delete_local(er);
+                        }
+                        return Err(throw_err(
+                            ctx,
+                            format!("数组签名 {sig_str} 的第 {i} 个元素不支持该 JS 类型"),
+                        ));
+                    }
+                }
+                let arr_ref = objects.add_object_array_with_class(elem_cls, refs);
+                for er in fresh_elems {
+                    objects.delete_local(er);
+                }
+                arr_ref
+            }
+            _ => {
+                return Err(throw_err(
+                    ctx,
+                    "传入普通 JS Array 时必须指定数组签名 sig（如 \"[B\"/\"[C\"/\"[I\"/\"[J\"），或改用 TypedArray / emu.jni.new*Array(...)",
+                ));
+            }
+        };
+        Ok((JValue::Object(r), true))
     } else if let Some(bi) = val.as_big_int() {
-        Ok(JValue::Long(bi.clone().to_i64().unwrap_or(0)))
+        let raw = bi.clone().to_i64().unwrap_or(0);
+        if sig_str.starts_with('L') || sig_str.starts_with('[') {
+            Ok((JValue::Object(JObjectRef(raw as u64)), false))
+        } else {
+            Ok((JValue::Long(raw), false))
+        }
     } else if let Some(n) = val.as_number() {
-        Ok(match sig_str {
-            "Z" => JValue::Boolean(n != 0.0),
+        let jv = match sig_str {
+            "Z" => JValue::Boolean(n != 0.0 && !n.is_nan()),
             "B" => JValue::Byte(n as i8),
             "C" => JValue::Char(n as u16),
             "S" => JValue::Short(n as i16),
@@ -474,17 +619,39 @@ fn js_field_val_to_jvalue<'js>(
             "J" => JValue::Long(n as i64),
             "F" => JValue::Float(n as f32),
             "D" => JValue::Double(n),
-            _ => {
-                let cand = JObjectRef(n as u64);
-                if objects.get(cand).is_some() {
-                    JValue::Object(cand)
+            s if s.starts_with('L') || s.starts_with('[') => {
+                JValue::Object(JObjectRef(if n.is_finite() && n >= 0.0 {
+                    n as u64
                 } else {
+                    0
+                }))
+            }
+            _ => {
+                if n.is_finite() && n > 0.0 && n.fract() == 0.0 {
+                    let cand = JObjectRef(n as u64);
+                    if objects.get(cand).is_some() {
+                        return Ok((JValue::Object(cand), false));
+                    }
+                }
+                if !n.is_finite()
+                    || n.fract() != 0.0
+                    || (n == 0.0 && n.is_sign_negative())
+                    || n.abs() > 9_007_199_254_740_991.0
+                {
+                    JValue::Double(n)
+                } else if n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) {
                     JValue::Int(n as i32)
+                } else {
+                    JValue::Long(n as i64)
                 }
             }
-        })
+        };
+        Ok((jv, false))
     } else {
-        Ok(JValue::Object(JObjectRef::NULL))
+        Err(throw_err(
+            ctx,
+            "不支持直接将普通 JS 对象写入 JNI 字段，请先通过 emu.jni.newObject(...) 创建句柄",
+        ))
     }
 }
 
@@ -1404,18 +1571,55 @@ pub(super) fn register_native_bridge<'js>(
                       cls: String,
                       fields_val: Value<'js>|
                       -> rquickjs::Result<f64> {
-                    let mut fields = HashMap::new();
+                    let norm_cls = cls.replace('.', "/");
+                    let mut raw_entries: Vec<(String, Value<'js>)> = Vec::new();
                     if let Some(obj) = fields_val.as_object() {
-                        for (k, v) in obj.props::<String, Value<'js>>().flatten() {
-                            fields.insert(k, js_val_to_jvalue(&v));
+                        for prop in obj.props::<String, Value<'js>>() {
+                            let (k, v) = prop?;
+                            raw_entries.push((k, v));
                         }
                     }
-                    let jobj = JObject::Custom {
-                        class_name: cls.replace('.', "/"),
-                        fields,
+                    let build_obj = |objs: &mut crate::jni::ObjectTable,
+                                     entries: Vec<(String, Value<'js>)>|
+                     -> rquickjs::Result<JObjectRef> {
+                        let mut fields = HashMap::with_capacity(entries.len());
+                        let mut fresh_refs = Vec::new();
+                        for (k, v) in entries {
+                            match js_field_val_to_jvalue(&ctx, v, "", objs) {
+                                Ok((jval, fresh)) => {
+                                    if fresh {
+                                        if let JValue::Object(r) = jval {
+                                            if !r.is_null() {
+                                                fresh_refs.push(r);
+                                            }
+                                        }
+                                    }
+                                    fields.insert(k, jval);
+                                }
+                                Err(e) => {
+                                    for r in fresh_refs {
+                                        objs.delete_local(r);
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        let parent = objs.add_local(JObject::Custom {
+                            class_name: norm_cls.clone(),
+                            fields,
+                        });
+                        // 释放自动创建子对象的未认领初始 LocalRef；子对象改由父容器可达性保活，
+                        // 在父对象被 DeleteLocalRef / PopLocalFrame 回收时自动级联释放。
+                        for r in fresh_refs {
+                            objs.delete_local(r);
+                        }
+                        Ok(parent)
                     };
-                    if let Some(r) = with_active_objects(|objs| objs.add_local(jobj.clone())) {
-                        return Ok(r.0 as f64);
+                    let mut entries_opt = Some(raw_entries);
+                    if let Some(res) = with_active_objects(|objs| {
+                        build_obj(objs, entries_opt.take().unwrap_or_default())
+                    }) {
+                        return Ok(res?.0 as f64);
                     }
                     let mut h = host.try_borrow_mut().map_err(|_| {
         throw_err(
@@ -1427,7 +1631,11 @@ pub(super) fn register_native_bridge<'js>(
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    Ok(entry.emu.jni_mut().objects.add_local(jobj).0 as f64)
+                    let r = build_obj(
+                        &mut entry.emu.jni_mut().objects,
+                        entries_opt.take().unwrap_or_default(),
+                    )?;
+                    Ok(r.0 as f64)
                 },
             )?,
         )?;
@@ -1783,30 +1991,40 @@ pub(super) fn register_native_bridge<'js>(
                     let jref = JObjectRef(obj_ref as u64);
                     let sig_str = sig.as_deref().unwrap_or("");
                     let mut val_opt = Some(val);
-                    if let Some(res) = with_active_objects(|objs| {
-                        let jval =
-                            js_field_val_to_jvalue(val_opt.take().unwrap(), sig_str, objs)?;
-                        if let JValue::Object(r) = jval {
-                            if !r.is_null() {
-                                objs.new_global(r);
+                    let apply_field = |objs: &mut crate::jni::ObjectTable,
+                                       val_in: Value<'js>|
+                     -> rquickjs::Result<()> {
+                        if !matches!(objs.get(jref), Some(JObject::Custom { .. })) {
+                            return Ok(());
+                        }
+                        let (jval, fresh) = js_field_val_to_jvalue(&ctx, val_in, sig_str, objs)?;
+                        let prev =
+                            if let Some(JObject::Custom { fields, .. }) = objs.get_mut(jref) {
+                                fields.insert(field_name.clone(), jval)
+                            } else {
+                                None
+                            };
+                        if fresh {
+                            if let JValue::Object(r) = jval {
+                                if !r.is_null() {
+                                    objs.delete_local(r);
+                                }
                             }
                         }
-                        if let Some(JObject::Custom { fields, .. }) = objs.get_mut(jref) {
-                            fields.insert(field_name.clone(), jval);
+                        if let Some(JValue::Object(old)) = prev {
+                            if !old.is_null() && jval.as_object() != Some(old) {
+                                objs.reclaim_if_unreachable(old);
+                            }
                         }
                         Ok(())
-                    }) {
+                    };
+                    if let Some(res) =
+                        with_active_objects(|objs| apply_field(objs, val_opt.take().unwrap()))
+                    {
                         return res;
                     }
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        let vm = &mut uc.get_data_mut().jni;
-                        let jval = js_field_val_to_jvalue(
-                            val_opt.take().unwrap(),
-                            sig_str,
-                            &mut vm.objects,
-                        )?;
-                        vm.set_instance_field(jref, &field_name, jval);
-                        Ok(())
+                        apply_field(&mut uc.get_data_mut().jni.objects, val_opt.take().unwrap())
                     })
                 },
             )?,
@@ -1861,12 +2079,20 @@ pub(super) fn register_native_bridge<'js>(
                       -> rquickjs::Result<()> {
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let vm = &mut uc.get_data_mut().jni;
-                        let jval = js_field_val_to_jvalue(
+                        let (jval, fresh) = js_field_val_to_jvalue(
+                            &ctx,
                             val,
                             sig.as_deref().unwrap_or(""),
                             &mut vm.objects,
                         )?;
                         vm.set_static_field(&cls, &field_name, jval);
+                        if fresh {
+                            if let JValue::Object(r) = jval {
+                                if !r.is_null() {
+                                    vm.objects.delete_local(r);
+                                }
+                            }
+                        }
                         Ok(())
                     })
                 },
@@ -2046,7 +2272,14 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'js>, emu_id: usize, obj_ref: f64| -> rquickjs::Result<Value<'js>> {
                     let r = JObjectRef(obj_ref as u64);
                     let info = if let Some(res) = with_active_objects(|objs| {
-                        objs.get(r).map(|o| (o.class_name().to_string(), object_kind_str(o)))
+                        objs.get(r).map(|o| {
+                            (
+                                objs.object_class_name(r)
+                                    .unwrap_or(o.class_name())
+                                    .to_string(),
+                                object_kind_str(o),
+                            )
+                        })
                     }) {
                         res
                     } else {

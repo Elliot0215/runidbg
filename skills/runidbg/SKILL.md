@@ -2,7 +2,7 @@
 name: runidbg
 description: >-
   Reverse-engineer, emulate, trace, and deobfuscate Android ARM64 (aarch64)
-  native shared libraries (.so) using runidbg v0.6.3 (runidbg-cli, QuickJS
+  native shared libraries (.so) using runidbg v0.7.0 (runidbg-cli, QuickJS
   scripting, MCP server, and runidbg-zygisk on-device Unicorn/QBDI tracer).
   Use when emulating Android .so libraries offline, capturing live on-device
   traces with register/memory/string filters or hot-controlled probes, or
@@ -13,7 +13,7 @@ description: >-
 
 # runidbg — Android ARM64 Emulation & Trace Analysis Skill
 
-Use `runidbg` (v0.6.3) to analyze stripped, obfuscated, or VMP-protected **Android ARM64 (`aarch64`) `.so` libraries** through a repeatable, evidence-driven workflow—either **100% offline** on macOS/Linux or **on-device** via `runidbg-zygisk` / Frida `librunidbg_agent.so`.
+Use `runidbg` (v0.7.0) to analyze stripped, obfuscated, or VMP-protected **Android ARM64 (`aarch64`) `.so` libraries** through a repeatable, evidence-driven workflow—either **100% offline** on macOS/Linux or **on-device** via `runidbg-zygisk` / Frida `librunidbg_agent.so`.
 
 ---
 
@@ -70,24 +70,31 @@ Pick the exact playbook for what Stage 1 uncovered (full command recipes in [ref
 
 ---
 
-## 3. Critical `v0.6.1` Semantics & Pitfalls
+## 3. Critical Semantics & Pitfalls
 
 1. **Always use 64-bit `BigInt` register APIs in QuickJS**: `ctx.reg("x8")` truncates above `2^53 - 1`. Use `ctx.reg64("x8")` / `emu.regs.get64("x8")` and `value64` in memory hooks.
 2. **Always pass `--freeze-layout` (or `freezeLayout: true`) for repeatable probes/diffs**: isolates host `emu.mem.alloc()` into `[host-scratch]` so guest `malloc` addresses never drift between runs.
-3. **Trace level & `.ext` pairing**:
+3. **JNI objects, `[B`/`[C`/`[I`/`[J` arrays, & field/method hooks (never intercept JNI vtable slots manually)**:
+   - `emu.jni.newObject(cls, fields)` accepts JNI handles (`newIntArray`/`newCharArray`/`newByteArray`/`newString`), JS strings, `TypedArray`s (`Uint8Array`/`Uint16Array`/`Int32Array`/`BigInt64Array`), numbers, booleans, and `BigInt`s; child object fields are kept alive by container reachability (cascade-reclaimed when the parent is freed) so native `GetObjectField` / `Get*Field` reads them directly. Use `emu.jni.setField(obj, name, val, sig?)` / `setStaticField(cls, name, val, sig?)` when an explicit JNI signature (e.g. `"[C"` from a JS string, or plain JS `Array` like `[1, 2, 3]` with `"[I"`) is needed.
+   - `emu.jni.getBytes(ref)` (`Uint8Array | null`), `getChars(ref)` (`Uint16Array | null`), `getCharArray(ref)` (`string`), `getInts(ref)`, and `getLongs(ref)` read **both JS-created and native-created** (`NewByteArray` / `NewCharArray` / `Set*ArrayRegion` / `Release*ArrayElements`) arrays, including inside reentrant hooks. If a reader returns `null`, call `emu.jni.describeObject(ref)` first to verify the actual object kind (e.g. `kind: "directBuffer"` vs `kind: "byte[]"`, or an un-released `GetByteArrayElements` buffer).
+   - `[C` (`jcharArray`) is fully supported across JNIEnv slots (`NewCharArray`, `Get/ReleaseCharArrayElements` including `JNI_COMMIT`, `Get/SetCharArrayRegion` with OOB exceptions, `GetPrimitiveArrayCritical`, `[[C`, `Cloneable`/`Serializable`), built-in Java methods (`String.toCharArray`/`getChars`/`valueOf([CII)`/`copyValueOf`, `StringBuilder`, `System.arraycopy`, `Arrays.copyOf`/`copyOfRange`/`equals`/`fill`, `array.clone()`), and JS field/method hooks (`[C` fields and `()[C` methods auto-convert returned JS strings to `jcharArray`). Prefer `emu.jni.hookField` / `emu.jni.hookMethod` over raw vtable hooking.
+4. **Nanosecond virtual clock & byte-exact stock C `zlib 1.4` HLE**:
+   - Control deterministic time at exact nanosecond resolution via `Emu.create({ timeNs, timeMs, timeSecs, clockStepNs, bootTimeNs, realtimeOffsetNs, realClock })` or `emu.vfs.setTimeNanos(ns)` / `setClockStepNanos(0n)` / `advanceTimeNanos(delta)` / `emu.vfs.timeInfo()` (or MCP `emu_set_time` / `emu_get_time`) — synchronized across syscalls, HLE libc, built-in JNI clocks, snapshots, and `.rtape`.
+   - Built-in `zlib` HLE (`compress*`/`uncompress*`/`deflate*`/`inflate*`/`crc32`/`adler32`) compiles stock C `zlib 1.4` statically (`-DZ_PREFIX`) with Android/Linux gzip `OS_CODE = 0x03`, matching Android `libz.so` byte-for-byte across macOS/Linux/Windows.
+5. **Trace level & `.ext` pairing**:
    - Only `level: "full"` produces `.ext` memory/HLE events required by `taint`, `decompile`, `mem`, `vm`, `strings`, and `search --addr/--bytes`.
    - In JS `emu.trace.start({ output })`, offline CLI/JS/MCP auto-detect compressed `.rtrace` archives vs raw `.idx` traces strictly by `RTRC` file header magic (so raw `.trace`, `.idx`, and even raw `.rtrace` + `.rtrace.ext` auto-load sibling `.ext` and `.modules`), and `triage <dir>` / `batch-diff <dir>` scan `.rtrace`, `.trace`, and `.idx`. Pack raw traces with `Trace.pack(...)` / `runidbg-cli pack` for compact sharing.
    - Always check `const st = emu.trace.stop(); if (st.truncated) ...` and increase `capacity` (default `262144`) when truncated.
-4. **Module-relative `--pc` in multi-module traces**: `--pc +0x1234` resolves against the first module in `.modules`. When multiple `.so` files are loaded, specify `--pc libtarget.so+0x1234`.
-5. **Global libc data symbols & unimplemented `STT_OBJECT`s**: `runidbg` automatically populates built-in libc data symbols (`environ` with Android env strings, `__sF`, `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`/`tzname`/`__progname`) in a dedicated RW HLE data region (`0x1020_0000`) and allocates RW zeroed fallback memory (with a `WARN`) for any unimplemented `STT_OBJECT` instead of filling an executable trampoline. Only patch a GOT slot manually if a target requires non-zero custom data before `.init_array`.
-6. **Prevent false constant folding & `verify=UNCHECKED` in `decompile`**: pass `--verify-trace <second.rtrace>` whenever using `--fold-rodata` so dynamic per-request variables are never folded into constants, and pass `--elf <lib.so>[@base]` (or JS `elf: "<lib.so>"`) when `.rodata` constants need ELF read-only segment folding/backfill. Use `strings --final-only` / `--dedup-addr` to filter RC4 S-Box swap noise.
-7. **On-device APatch/Zygisk binary pulls**: never use `adb exec-out "su -c 'cat ...'"` (APatch `su` allocates a PTY and corrupts `\n` -> `\r\n`). Use [`scripts/zygisk-trace.sh pull`](../../scripts/zygisk-trace.sh) or `su -c 'cp ... /data/local/tmp/'` + `adb pull`.
+6. **Module-relative `--pc` in multi-module traces**: `--pc +0x1234` resolves against the first module in `.modules`. When multiple `.so` files are loaded, specify `--pc libtarget.so+0x1234`.
+7. **Global libc data symbols & unimplemented `STT_OBJECT`s**: `runidbg` automatically populates built-in libc data symbols (`environ` with Android env strings, `__sF`, `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`/`tzname`/`__progname`, `_ctype_`) in a dedicated RW HLE data region (`0x1020_0000`) and allocates RW zeroed fallback memory (with a `WARN`) for any unimplemented `STT_OBJECT` instead of filling an executable trampoline. Only patch a GOT slot manually if a target requires non-zero custom data before `.init_array`.
+8. **Prevent false constant folding & `verify=UNCHECKED` in `decompile`**: pass `--verify-trace <second.rtrace>` whenever using `--fold-rodata` so dynamic per-request variables are never folded into constants, and pass `--elf <lib.so>[@base]` (or JS `elf: "<lib.so>"`) when `.rodata` constants need ELF read-only segment folding/backfill. Use `strings --final-only` / `--dedup-addr` to filter RC4 S-Box swap noise.
+9. **On-device APatch/Zygisk binary pulls**: never use `adb exec-out "su -c 'cat ...'"` (APatch `su` allocates a PTY and corrupts `\n` -> `\r\n`). Use [`scripts/zygisk-trace.sh pull`](../../scripts/zygisk-trace.sh) or `su -c 'cp ... /data/local/tmp/'` + `adb pull`.
 
 ---
 
 ## 4. Reference Index (Load On Demand)
 
-- **Offline CLI, `--json`, & 41 MCP Tools**: [references/cli-reference.md](./references/cli-reference.md)
-- **QuickJS Offline Emulation, `EnvDiag`, Hooks & `.rtape` Time-Travel**: [references/js-emulation.md](./references/js-emulation.md)
+- **Offline CLI, `--json`, macOS GUI, & 45 MCP Tools**: [references/cli-reference.md](./references/cli-reference.md)
+- **QuickJS Offline Emulation, JNI Objects/Arrays, Clock, `EnvDiag`, Hooks & `.rtape` Time-Travel**: [references/js-emulation.md](./references/js-emulation.md)
 - **On-Device `runidbg-zygisk` (Unicorn/QBDI, Filters, Probe Mode, Hot Control)**: [references/zygisk-ondevice.md](./references/zygisk-ondevice.md)
 - **Battle-Tested ARM64 Reversing Playbooks (VMP, Crypto, `batch-diff`, Anti-Debug)**: [references/reversing-playbooks.md](./references/reversing-playbooks.md)

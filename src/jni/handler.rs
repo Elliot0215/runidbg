@@ -160,11 +160,14 @@ pub trait JniHandler {
 
     fn call_static_boolean_method(
         &mut self,
-        _ctx: &mut JniContext<'_>,
+        ctx: &mut JniContext<'_>,
         class_name: &str,
         method: &MethodDesc,
-        _args: &[JValue],
+        args: &[JValue],
     ) -> bool {
+        if let Some(v) = try_default_call_static_boolean_method(ctx, class_name, method, args) {
+            return v;
+        }
         tracing::warn!(target: "runidbg::jni", 
             "[JNI] 未处理的 CallStaticBooleanMethod: {}.{}{}",
             class_name, method.name, method.sig
@@ -198,11 +201,14 @@ pub trait JniHandler {
 
     fn call_static_void_method(
         &mut self,
-        _ctx: &mut JniContext<'_>,
+        ctx: &mut JniContext<'_>,
         class_name: &str,
         method: &MethodDesc,
-        _args: &[JValue],
+        args: &[JValue],
     ) {
+        if try_default_call_static_void_method(ctx, class_name, method, args) {
+            return;
+        }
         tracing::warn!(target: "runidbg::jni", 
             "[JNI] 未处理的 CallStaticVoidMethod: {}.{}{}",
             class_name, method.name, method.sig
@@ -216,10 +222,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> bool {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Boolean(b)) => *b,
-                _ => false,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_boolean_coerced)
+                .unwrap_or(false),
             _ => false,
         }
     }
@@ -231,10 +237,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> i32 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Int(v)) => *v,
-                _ => 0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_int_coerced)
+                .unwrap_or(0),
             Some(JObject::PackageInfo { version_code, .. }) if field.name == "versionCode" => {
                 *version_code
             }
@@ -249,10 +255,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> i64 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Long(v)) => *v,
-                _ => 0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_long_coerced)
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -419,10 +425,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> i8 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Byte(v)) => *v,
-                _ => 0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_byte_coerced)
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -434,10 +440,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> u16 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Char(v)) => *v,
-                _ => 0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_char_coerced)
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -449,10 +455,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> i16 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Short(v)) => *v,
-                _ => 0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_short_coerced)
+                .unwrap_or(0),
             _ => 0,
         }
     }
@@ -464,10 +470,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> f32 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Float(v)) => *v,
-                _ => 0.0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_float_coerced)
+                .unwrap_or(0.0),
             _ => 0.0,
         }
     }
@@ -479,10 +485,10 @@ pub trait JniHandler {
         field: &FieldDesc,
     ) -> f64 {
         match ctx.objects.get(obj) {
-            Some(JObject::Custom { fields, .. }) => match fields.get(&field.name) {
-                Some(JValue::Double(v)) => *v,
-                _ => 0.0,
-            },
+            Some(JObject::Custom { fields, .. }) => fields
+                .get(&field.name)
+                .and_then(JValue::as_double_coerced)
+                .unwrap_or(0.0),
             _ => 0.0,
         }
     }
@@ -1167,6 +1173,24 @@ pub fn default_call_object_method(
         {
             ctx.objects.add_local(JObject::ObjectArray(Vec::new()))
         }
+        (
+            Some(
+                arr @ (JObject::BooleanArray(_)
+                | JObject::ByteArray(_)
+                | JObject::CharArray(_)
+                | JObject::ShortArray(_)
+                | JObject::IntArray(_)
+                | JObject::LongArray(_)
+                | JObject::FloatArray(_)
+                | JObject::DoubleArray(_)
+                | JObject::ObjectArray(_)),
+            ),
+            "clone",
+        ) => {
+            let cloned = ctx.objects.add_local(arr);
+            ctx.objects.copy_array_class_name(obj, cloned);
+            cloned
+        }
         _ => {
             tracing::warn!(target: "runidbg::jni", 
                 "[JNI] 未处理的 CallObjectMethod: {}.{}{}",
@@ -1543,6 +1567,33 @@ pub fn try_default_call_void_method(
             }
             true
         }
+        (Some(JObject::String(s)), "getChars") => {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            let src_begin_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
+            let src_end_raw = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+            let dst_ref = args
+                .get(2)
+                .and_then(|v| v.as_object())
+                .unwrap_or(JObjectRef::NULL);
+            let dst_begin_raw = args.get(3).and_then(|v| v.as_int()).unwrap_or(-1);
+            if src_begin_raw >= 0 && src_end_raw >= src_begin_raw && dst_begin_raw >= 0 {
+                let src_begin = src_begin_raw as usize;
+                let src_end = src_end_raw as usize;
+                let dst_begin = dst_begin_raw as usize;
+                if src_end <= units.len() {
+                    let slice = &units[src_begin..src_end];
+                    if let Some(JObject::CharArray(dst)) = ctx.objects.get_mut(dst_ref) {
+                        if dst_begin <= dst.len() {
+                            let count = slice.len().min(dst.len() - dst_begin);
+                            if count > 0 {
+                                dst[dst_begin..dst_begin + count].copy_from_slice(&slice[..count]);
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
         (Some(JObject::StringBuilder { units, .. }), "getChars") => {
             let src_begin_raw = args.first().and_then(|v| v.as_int()).unwrap_or(-1);
             let src_end_raw = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
@@ -1816,12 +1867,89 @@ pub fn default_call_static_object_method(
             class_name: "java/lang/Thread".to_string(),
             fields: Default::default(),
         })),
-        ("java/lang/String", "valueOf") => {
-            let text = args
+        ("java/lang/String", "valueOf" | "copyValueOf") => {
+            if method.sig.starts_with("([CII") {
+                let chars = args
+                    .first()
+                    .and_then(|v| v.as_object())
+                    .and_then(|r| ctx.objects.get_chars(r))
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                let offset_raw = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+                let count_raw = args.get(2).and_then(|v| v.as_int()).unwrap_or(-1);
+                if offset_raw < 0 || count_raw < 0 {
+                    return Some(JObjectRef::NULL);
+                }
+                let offset = offset_raw as usize;
+                let count = count_raw as usize;
+                let Some(end) = offset.checked_add(count) else {
+                    return Some(JObjectRef::NULL);
+                };
+                if end > chars.len() {
+                    return Some(JObjectRef::NULL);
+                }
+                Some(ctx.objects.add_string(String::from_utf16_lossy(&chars[offset..end])))
+            } else {
+                let text = args
+                    .first()
+                    .map(|v| jvalue_to_java_string(ctx, v))
+                    .unwrap_or_else(|| "null".to_string());
+                Some(ctx.objects.add_string(text))
+            }
+        }
+        ("java/util/Arrays", "copyOf" | "copyOfRange") => {
+            const MAX_ARR_COPY: usize = 16 * 1024 * 1024;
+            let src_ref = args
                 .first()
-                .map(|v| jvalue_to_java_string(ctx, v))
-                .unwrap_or_else(|| "null".to_string());
-            Some(ctx.objects.add_string(text))
+                .and_then(|v| v.as_object())
+                .unwrap_or(JObjectRef::NULL);
+            let src_obj = ctx.objects.get(src_ref).cloned();
+            let Some(src_len) = src_obj.as_ref().and_then(JObject::array_len) else {
+                return Some(JObjectRef::NULL);
+            };
+            let (from, new_len) = if method.name == "copyOf" {
+                let len = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+                if len < 0 {
+                    return Some(JObjectRef::NULL);
+                }
+                (0usize, (len as usize).min(MAX_ARR_COPY))
+            } else {
+                let f = args.get(1).and_then(|v| v.as_int()).unwrap_or(-1);
+                let t = args.get(2).and_then(|v| v.as_int()).unwrap_or(-1);
+                if f < 0 || t < f || (f as usize) > src_len {
+                    return Some(JObjectRef::NULL);
+                }
+                (f as usize, ((t - f) as usize).min(MAX_ARR_COPY))
+            };
+            fn copy_slice<T: Copy + Default>(src: &[T], from: usize, new_len: usize) -> Vec<T> {
+                let mut out = vec![T::default(); new_len];
+                if from < src.len() && new_len > 0 {
+                    let avail = (src.len() - from).min(new_len);
+                    out[..avail].copy_from_slice(&src[from..from + avail]);
+                }
+                out
+            }
+            let copied = match src_obj {
+                Some(JObject::BooleanArray(v)) => {
+                    JObject::BooleanArray(copy_slice(&v, from, new_len))
+                }
+                Some(JObject::ByteArray(v)) => JObject::ByteArray(copy_slice(&v, from, new_len)),
+                Some(JObject::CharArray(v)) => JObject::CharArray(copy_slice(&v, from, new_len)),
+                Some(JObject::ShortArray(v)) => JObject::ShortArray(copy_slice(&v, from, new_len)),
+                Some(JObject::IntArray(v)) => JObject::IntArray(copy_slice(&v, from, new_len)),
+                Some(JObject::LongArray(v)) => JObject::LongArray(copy_slice(&v, from, new_len)),
+                Some(JObject::FloatArray(v)) => JObject::FloatArray(copy_slice(&v, from, new_len)),
+                Some(JObject::DoubleArray(v)) => {
+                    JObject::DoubleArray(copy_slice(&v, from, new_len))
+                }
+                Some(JObject::ObjectArray(v)) => {
+                    JObject::ObjectArray(copy_slice(&v, from, new_len))
+                }
+                _ => return Some(JObjectRef::NULL),
+            };
+            let dst_ref = ctx.objects.add_local(copied);
+            ctx.objects.copy_array_class_name(src_ref, dst_ref);
+            Some(dst_ref)
         }
         ("java/lang/System", "getProperty") => {
             let key = args
@@ -2091,6 +2219,166 @@ pub fn default_call_static_object_method(
         }
         _ => None,
     }
+}
+
+/// 尝试匹配内置高频静态 `boolean` 方法（如 `Arrays.equals`），命中返回 `Some`
+pub fn try_default_call_static_boolean_method(
+    ctx: &mut JniContext<'_>,
+    class_name: &str,
+    method: &MethodDesc,
+    args: &[JValue],
+) -> Option<bool> {
+    if class_name == "java/util/Arrays" && method.name == "equals" && args.len() == 2 {
+        let a = args[0].as_object().unwrap_or(JObjectRef::NULL);
+        let b = args[1].as_object().unwrap_or(JObjectRef::NULL);
+        if a == b {
+            return Some(true);
+        }
+        if a.is_null() || b.is_null() {
+            return Some(false);
+        }
+        let eq = match (ctx.objects.get(a), ctx.objects.get(b)) {
+            (Some(JObject::BooleanArray(x)), Some(JObject::BooleanArray(y))) => x == y,
+            (Some(JObject::ByteArray(x)), Some(JObject::ByteArray(y))) => x == y,
+            (Some(JObject::CharArray(x)), Some(JObject::CharArray(y))) => x == y,
+            (Some(JObject::ShortArray(x)), Some(JObject::ShortArray(y))) => x == y,
+            (Some(JObject::IntArray(x)), Some(JObject::IntArray(y))) => x == y,
+            (Some(JObject::LongArray(x)), Some(JObject::LongArray(y))) => x == y,
+            (Some(JObject::FloatArray(x)), Some(JObject::FloatArray(y))) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(u, v)| (u.is_nan() && v.is_nan()) || u.to_bits() == v.to_bits())
+            }
+            (Some(JObject::DoubleArray(x)), Some(JObject::DoubleArray(y))) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(u, v)| (u.is_nan() && v.is_nan()) || u.to_bits() == v.to_bits())
+            }
+            (Some(JObject::ObjectArray(x)), Some(JObject::ObjectArray(y))) => {
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(&u, &v)| jobject_keys_equal(ctx.objects, u, v))
+            }
+            _ => false,
+        };
+        return Some(eq);
+    }
+    None
+}
+
+/// 尝试匹配内置高频静态 `void` 方法（如 `System.arraycopy`、`Arrays.fill`），命中返回 `true`
+pub fn try_default_call_static_void_method(
+    ctx: &mut JniContext<'_>,
+    class_name: &str,
+    method: &MethodDesc,
+    args: &[JValue],
+) -> bool {
+    if class_name == "java/lang/System" && method.name == "arraycopy" && args.len() >= 5 {
+        let src_ref = args[0].as_object().unwrap_or(JObjectRef::NULL);
+        let src_pos_raw = args[1].as_int().unwrap_or(-1);
+        let dst_ref = args[2].as_object().unwrap_or(JObjectRef::NULL);
+        let dst_pos_raw = args[3].as_int().unwrap_or(-1);
+        let len_raw = args[4].as_int().unwrap_or(-1);
+        if src_pos_raw < 0 || dst_pos_raw < 0 || len_raw <= 0 {
+            return true;
+        }
+        let sp = src_pos_raw as usize;
+        let dp = dst_pos_raw as usize;
+        let len = len_raw as usize;
+        let Some(src_obj) = ctx.objects.get(src_ref).cloned() else {
+            return true;
+        };
+        let Some(dst_obj) = ctx.objects.get_mut(dst_ref) else {
+            return true;
+        };
+        fn blit<T: Copy>(src: &[T], sp: usize, dst: &mut [T], dp: usize, len: usize) {
+            if let (Some(se), Some(de)) = (sp.checked_add(len), dp.checked_add(len)) {
+                if se <= src.len() && de <= dst.len() {
+                    dst[dp..de].copy_from_slice(&src[sp..se]);
+                }
+            }
+        }
+        match (src_obj, dst_obj) {
+            (JObject::BooleanArray(s), JObject::BooleanArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::ByteArray(s), JObject::ByteArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::CharArray(s), JObject::CharArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::ShortArray(s), JObject::ShortArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::IntArray(s), JObject::IntArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::LongArray(s), JObject::LongArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::FloatArray(s), JObject::FloatArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::DoubleArray(s), JObject::DoubleArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::ObjectArray(s), JObject::ObjectArray(d)) => blit(&s, sp, d, dp, len),
+            _ => {}
+        }
+        return true;
+    }
+
+    if class_name == "java/util/Arrays" && method.name == "fill" && args.len() >= 2 {
+        let arr_ref = args[0].as_object().unwrap_or(JObjectRef::NULL);
+        let (range_opt, val) = if args.len() >= 4 {
+            let f = args[1].as_int().unwrap_or(-1);
+            let t = args[2].as_int().unwrap_or(-1);
+            if f < 0 || t < f {
+                return true;
+            }
+            (Some((f as usize, t as usize)), args[3])
+        } else {
+            (None, args[1])
+        };
+        if let Some(arr) = ctx.objects.get_mut(arr_ref) {
+            let total = arr.array_len().unwrap_or(0);
+            let (from, to) = match range_opt {
+                Some((f, t)) if t <= total => (f, t),
+                Some(_) => return true,
+                None => (0, total),
+            };
+            match arr {
+                JObject::BooleanArray(v) => {
+                    let b = u8::from(val.as_boolean_coerced().unwrap_or(false));
+                    v[from..to].fill(b);
+                }
+                JObject::ByteArray(v) => {
+                    let b = val.as_byte_coerced().unwrap_or(0) as u8;
+                    v[from..to].fill(b);
+                }
+                JObject::CharArray(v) => {
+                    let c = val.as_char_coerced().unwrap_or(0);
+                    v[from..to].fill(c);
+                }
+                JObject::ShortArray(v) => {
+                    let s = val.as_short_coerced().unwrap_or(0);
+                    v[from..to].fill(s);
+                }
+                JObject::IntArray(v) => {
+                    let i = val.as_int_coerced().unwrap_or(0);
+                    v[from..to].fill(i);
+                }
+                JObject::LongArray(v) => {
+                    let l = val.as_long_coerced().unwrap_or(0);
+                    v[from..to].fill(l);
+                }
+                JObject::FloatArray(v) => {
+                    let f = val.as_float_coerced().unwrap_or(0.0);
+                    v[from..to].fill(f);
+                }
+                JObject::DoubleArray(v) => {
+                    let d = val.as_double_coerced().unwrap_or(0.0);
+                    v[from..to].fill(d);
+                }
+                JObject::ObjectArray(v) => {
+                    let r = val.as_object().unwrap_or(JObjectRef::NULL);
+                    v[from..to].fill(r);
+                }
+                _ => {}
+            }
+        }
+        return true;
+    }
+
+    false
 }
 
 /// 尝试匹配内置高频 JDK / Kotlin 类的 `NewObject` 构造（命中返回 `Some`）

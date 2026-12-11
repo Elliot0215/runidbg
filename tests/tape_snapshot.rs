@@ -1148,3 +1148,39 @@ fn tape_hypervisor_cross_backend_relay_and_trace() {
     let _ = std::fs::remove_file(&tape_hv);
     let _ = std::fs::remove_file(&tape_uc);
 }
+
+#[test]
+fn tape_preserves_jni_object_array_class_names() {
+    let tape_path = std::env::temp_dir().join(format!(
+        "runidbg_test_oacn_{}_{}.rtape",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&tape_path);
+
+    let arr2d_ref;
+    {
+        let mut emu = AndroidEmulator::builder().build().unwrap();
+        let row = emu.jni_mut().objects.add_char_array(vec![0x41, 0x42]);
+        arr2d_ref = emu
+            .jni_mut()
+            .objects
+            .add_object_array_with_class("[C", vec![row]);
+        assert_eq!(emu.jni().objects.object_class_name(arr2d_ref), Some("[[C"));
+        emu.save_tape(&tape_path, "with_oacn").unwrap();
+    }
+
+    {
+        let (emu2, _) = AndroidEmulator::from_tape(&tape_path, BackendKind::Unicorn).unwrap();
+        assert_eq!(
+            emu2.jni().objects.object_class_name(arr2d_ref),
+            Some("[[C"),
+            "ObjectArray [[C class name must survive .rtape save/load"
+        );
+    }
+
+    let _ = std::fs::remove_file(&tape_path);
+}

@@ -272,11 +272,10 @@ impl McpServer {
                     .get("target")
                     .ok_or_else(|| anyhow!("缺少参数 target（符号名或地址）"))?;
                 let target_json = serde_json::to_string(target)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
+                let call_args_json = match args.get("args") {
+                    Some(Value::Null) | None => "[]".to_string(),
+                    Some(v) => serde_json::to_string(v)?,
+                };
                 let code = if let Some(mid) = mod_id {
                     format!(
                         "(() => {{ \
@@ -650,11 +649,10 @@ impl McpServer {
                     .get("target")
                     .ok_or_else(|| anyhow!("缺少参数 `target`"))?;
                 let target_json = serde_json::to_string(target)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
+                let call_args_json = match args.get("args") {
+                    Some(Value::Null) | None => "[]".to_string(),
+                    Some(v) => serde_json::to_string(v)?,
+                };
                 let level = args
                     .get("level")
                     .and_then(Value::as_str)
@@ -695,11 +693,10 @@ impl McpServer {
                     .get("callTarget")
                     .ok_or_else(|| anyhow!("缺少参数 `callTarget`"))?;
                 let target_json = serde_json::to_string(call_target)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
+                let call_args_json = match args.get("args") {
+                    Some(Value::Null) | None => "[]".to_string(),
+                    Some(v) => serde_json::to_string(v)?,
+                };
                 let arg_count = args.get("argCount").and_then(Value::as_u64).unwrap_or(4).min(8);
 
                 let invoke_expr = if let Some(mid) = mod_id {
@@ -822,11 +819,10 @@ impl McpServer {
                 let emu_id = req_u64(args, "emuId")?;
                 let cls_json = serde_json::to_string(req_str(args, "className")?)?;
                 let method_json = serde_json::to_string(req_str(args, "methodName")?)?;
-                let call_args_json = args
-                    .get("args")
-                    .map(serde_json::to_string)
-                    .transpose()?
-                    .unwrap_or_else(|| "[]".to_string());
+                let call_args_json = match args.get("args") {
+                    Some(Value::Null) | None => "[]".to_string(),
+                    Some(v) => serde_json::to_string(v)?,
+                };
                 let this_opt = args
                     .get("thisObj")
                     .and_then(Value::as_u64)

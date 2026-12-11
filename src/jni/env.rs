@@ -11,7 +11,7 @@ use crate::error::EmuResult;
 use crate::jni::handler::{DefaultJniHandler, JniContext, JniHandler};
 use crate::jni::types::{
     FieldDesc, JObject, JObjectRef, JValue, MethodDesc, ObjectTable, RegisteredNative, JNI_ABORT,
-    JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6,
+    JNI_COMMIT, JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6,
 };
 use crate::jni::va_list::{
     read_varargs_direct, read_varargs_jvalue_array, read_varargs_va_list,
@@ -377,7 +377,7 @@ impl JniVm {
         }
     }
 
-    /// 设置类静态字段（类名自动归一化 `.` -> `/`；对象引用自动持有 GlobalRef 避免被 PopLocalFrame 回收）
+    /// 设置类静态字段（类名自动归一化 `.` -> `/`；对象引用自动持有 GlobalRef 避免被 PopLocalFrame 回收，覆写时释放旧 GlobalRef）
     pub fn set_static_field(&mut self, class_name: &str, field_name: &str, val: JValue) {
         let cls = class_name.replace('.', "/");
         if let JValue::Object(r) = val {
@@ -385,7 +385,12 @@ impl JniVm {
                 self.objects.new_global(r);
             }
         }
-        self.static_fields.insert((cls, field_name.to_string()), val);
+        let prev = self.static_fields.insert((cls, field_name.to_string()), val);
+        if let Some(JValue::Object(old)) = prev {
+            if !old.is_null() {
+                self.objects.delete_global(old);
+            }
+        }
     }
 
     /// 查询类静态字段
@@ -394,15 +399,18 @@ impl JniVm {
         self.static_fields.get(&(cls, field_name.to_string()))
     }
 
-    /// 设置实例对象（`JObject::Custom`）字段（对象引用自动升级 GlobalRef 避免被 PopLocalFrame 回收）
+    /// 设置实例对象（`JObject::Custom`）字段（容器可达性由 `ObjectTable::is_referenced_by_container` 自动保活，
+    /// 销毁父对象或覆写字段时自动级联回收无引用子对象，不再额外 `new_global` 造成永久泄漏）
     pub fn set_instance_field(&mut self, obj: JObjectRef, field_name: &str, val: JValue) {
-        if let JValue::Object(r) = val {
-            if !r.is_null() {
-                self.objects.new_global(r);
+        let prev = if let Some(JObject::Custom { fields, .. }) = self.objects.get_mut(obj) {
+            fields.insert(field_name.to_string(), val)
+        } else {
+            None
+        };
+        if let Some(JValue::Object(old)) = prev {
+            if !old.is_null() && val.as_object() != Some(old) {
+                self.objects.reclaim_if_unreachable(old);
             }
-        }
-        if let Some(JObject::Custom { fields, .. }) = self.objects.get_mut(obj) {
-            fields.insert(field_name.to_string(), val);
         }
     }
 
@@ -458,7 +466,13 @@ impl JniVm {
             JObject::Custom { .. } => "custom",
             _ => "builtin",
         };
-        Some((obj.class_name().to_string(), kind))
+        Some((
+            self.objects
+                .object_class_name(r)
+                .unwrap_or(obj.class_name())
+                .to_string(),
+            kind,
+        ))
     }
 
     /// 捕获 JNI 对象引用表、方法/字段注册表与临时缓冲区映射快照
@@ -788,11 +802,22 @@ impl JniVm {
     }
 
     fn resolve_class_name(&self, class_ref: JObjectRef) -> String {
-        match self.objects.get(class_ref) {
-            Some(JObject::Class { name }) => name.clone(),
-            Some(other) => other.class_name().to_string(),
-            None => "<unknown>".to_string(),
+        self.objects
+            .object_class_name(class_ref)
+            .unwrap_or("<unknown>")
+            .to_string()
+    }
+
+    fn throw_exception_msg(&mut self, cls: &str, msg: &str) {
+        let exc = self.objects.add_string(format!("{cls}: {msg}"));
+        let old = self.pending_exception;
+        self.objects.new_global(exc);
+        self.objects.delete_local(exc);
+        if !old.is_null() {
+            self.objects.delete_global(old);
         }
+        self.pending_exception = exc;
+        self.breadcrumbs.push(format!("[JNI] Throw {cls}: {msg}"));
     }
 }
 
@@ -1130,7 +1155,13 @@ where
                 let (vm, _) = get_state(uc.get_data_mut());
                 let sub = vm.resolve_class_name(JObjectRef(x1));
                 let sup = vm.resolve_class_name(JObjectRef(x2));
-                if sup == "java/lang/Object" {
+                if sub == "<unknown>" || sup == "<unknown>" {
+                    JNI_FALSE
+                } else if sub == sup
+                    || sup == "java/lang/Object"
+                    || (sub.starts_with('[')
+                        && matches!(sup.as_str(), "java/lang/Cloneable" | "java/io/Serializable"))
+                {
                     JNI_TRUE
                 } else if let Some(ok) = vm.dex_index.is_assignable_from(&sub, &sup) {
                     if ok { JNI_TRUE } else { JNI_FALSE }
@@ -1340,7 +1371,16 @@ where
                 let (vm, _) = get_state(uc.get_data_mut());
                 let obj_cls = vm.resolve_class_name(JObjectRef(x1));
                 let target_cls = vm.resolve_class_name(JObjectRef(x2));
-                if obj_cls == target_cls || target_cls == "java/lang/Object" {
+                if obj_cls == "<unknown>" || target_cls == "<unknown>" {
+                    JNI_FALSE
+                } else if obj_cls == target_cls
+                    || target_cls == "java/lang/Object"
+                    || (obj_cls.starts_with('[')
+                        && matches!(
+                            target_cls.as_str(),
+                            "java/lang/Cloneable" | "java/io/Serializable"
+                        ))
+                {
                     JNI_TRUE
                 } else {
                     JNI_FALSE
@@ -1521,8 +1561,8 @@ where
                     let max_len = vm.jni_tracer.max_str_len;
                     let obj_cls = vm
                         .objects
-                        .get(o)
-                        .map(|obj| obj.class_name().to_string())
+                        .object_class_name(o)
+                        .map(str::to_string)
                         .unwrap_or_else(|| field.class_name.clone());
                     let ret_s = format_jobject_summary(&vm.objects, JObjectRef(out), max_len);
                     vm.jni_tracer.record(
@@ -1543,7 +1583,7 @@ where
         }
         96 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
             if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Boolean(b)) = fields.get(&f.name).copied() {
+                if let Some(b) = fields.get(&f.name).and_then(JValue::as_boolean_coerced) {
                     return u64::from(b);
                 }
             }
@@ -1551,7 +1591,7 @@ where
         }),
         97 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
             if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Byte(v)) = fields.get(&f.name).copied() {
+                if let Some(v) = fields.get(&f.name).and_then(JValue::as_byte_coerced) {
                     return v as i64 as u64;
                 }
             }
@@ -1559,7 +1599,7 @@ where
         }),
         98 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
             if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Char(v)) = fields.get(&f.name).copied() {
+                if let Some(v) = fields.get(&f.name).and_then(JValue::as_char_coerced) {
                     return u64::from(v);
                 }
             }
@@ -1567,7 +1607,7 @@ where
         }),
         99 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
             if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Short(v)) = fields.get(&f.name).copied() {
+                if let Some(v) = fields.get(&f.name).and_then(JValue::as_short_coerced) {
                     return v as i64 as u64;
                 }
             }
@@ -1575,7 +1615,7 @@ where
         }),
         100 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
             if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Int(v)) = fields.get(&f.name).copied() {
+                if let Some(v) = fields.get(&f.name).and_then(JValue::as_int_coerced) {
                     return v as i64 as u64;
                 }
             }
@@ -1583,7 +1623,7 @@ where
         }),
         101 => dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
             if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                if let Some(JValue::Long(v)) = fields.get(&f.name).copied() {
+                if let Some(v) = fields.get(&f.name).and_then(JValue::as_long_coerced) {
                     return v as u64;
                 }
             }
@@ -1592,7 +1632,7 @@ where
         102 => {
             let bits = dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
                 if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                    if let Some(JValue::Float(v)) = fields.get(&f.name).copied() {
+                    if let Some(v) = fields.get(&f.name).and_then(JValue::as_float_coerced) {
                         return u64::from(v.to_bits());
                     }
                 }
@@ -1604,7 +1644,7 @@ where
         103 => {
             let bits = dispatch_instance_field(uc, x1, x2, get_state, |h, ctx, o, f| {
                 if let Some(JObject::Custom { fields, .. }) = ctx.objects.get(o) {
-                    if let Some(JValue::Double(v)) = fields.get(&f.name).copied() {
+                    if let Some(v) = fields.get(&f.name).and_then(JValue::as_double_coerced) {
                         return v.to_bits();
                     }
                 }
@@ -1641,8 +1681,8 @@ where
                     let max_len = vm.jni_tracer.max_str_len;
                     let obj_cls = vm
                         .objects
-                        .get(obj)
-                        .map(|o| o.class_name().to_string())
+                        .object_class_name(obj)
+                        .map(str::to_string)
                         .unwrap_or_else(|| field.class_name.clone());
                     let val_s = format_jvalue_summary(&vm.objects, &val, max_len);
                     vm.jni_tracer.record(
@@ -1816,7 +1856,10 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Boolean(b)) = vm.get_static_field(&cls, &field.name).copied() {
+                if let Some(b) = vm
+                    .get_static_field(&cls, &field.name)
+                    .and_then(JValue::as_boolean_coerced)
+                {
                     u64::from(b)
                 } else {
                     set_last_jni_hook_id(None);
@@ -1838,14 +1881,18 @@ where
                             objects: &mut vm.objects,
                             package_name: &vm.package_name,
                         };
-                        match vm.handler.on_unhandled_static_field(
-                            &mut ctx,
-                            "GetStaticBooleanField",
-                            &cls,
-                            &field,
-                        ) {
-                            Some(JValue::Boolean(b)) => u64::from(b),
-                            _ => 0,
+                        match vm
+                            .handler
+                            .on_unhandled_static_field(
+                                &mut ctx,
+                                "GetStaticBooleanField",
+                                &cls,
+                                &field,
+                            )
+                            .and_then(|v| v.as_boolean_coerced())
+                        {
+                            Some(b) => u64::from(b),
+                            None => 0,
                         }
                     }
                 }
@@ -1857,7 +1904,10 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Byte(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if let Some(v) = vm
+                    .get_static_field(&cls, &field.name)
+                    .and_then(JValue::as_byte_coerced)
+                {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -1879,14 +1929,18 @@ where
                             objects: &mut vm.objects,
                             package_name: &vm.package_name,
                         };
-                        match vm.handler.on_unhandled_static_field(
-                            &mut ctx,
-                            "GetStaticByteField",
-                            &cls,
-                            &field,
-                        ) {
-                            Some(JValue::Byte(b)) => b as i64 as u64,
-                            _ => 0,
+                        match vm
+                            .handler
+                            .on_unhandled_static_field(
+                                &mut ctx,
+                                "GetStaticByteField",
+                                &cls,
+                                &field,
+                            )
+                            .and_then(|v| v.as_byte_coerced())
+                        {
+                            Some(b) => b as i64 as u64,
+                            None => 0,
                         }
                     }
                 }
@@ -1898,7 +1952,10 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Char(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if let Some(v) = vm
+                    .get_static_field(&cls, &field.name)
+                    .and_then(JValue::as_char_coerced)
+                {
                     u64::from(v)
                 } else {
                     set_last_jni_hook_id(None);
@@ -1920,14 +1977,18 @@ where
                             objects: &mut vm.objects,
                             package_name: &vm.package_name,
                         };
-                        match vm.handler.on_unhandled_static_field(
-                            &mut ctx,
-                            "GetStaticCharField",
-                            &cls,
-                            &field,
-                        ) {
-                            Some(JValue::Char(c)) => u64::from(c),
-                            _ => 0,
+                        match vm
+                            .handler
+                            .on_unhandled_static_field(
+                                &mut ctx,
+                                "GetStaticCharField",
+                                &cls,
+                                &field,
+                            )
+                            .and_then(|v| v.as_char_coerced())
+                        {
+                            Some(c) => u64::from(c),
+                            None => 0,
                         }
                     }
                 }
@@ -1939,7 +2000,10 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Short(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if let Some(v) = vm
+                    .get_static_field(&cls, &field.name)
+                    .and_then(JValue::as_short_coerced)
+                {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -1961,14 +2025,18 @@ where
                             objects: &mut vm.objects,
                             package_name: &vm.package_name,
                         };
-                        match vm.handler.on_unhandled_static_field(
-                            &mut ctx,
-                            "GetStaticShortField",
-                            &cls,
-                            &field,
-                        ) {
-                            Some(JValue::Short(s)) => s as i64 as u64,
-                            _ => 0,
+                        match vm
+                            .handler
+                            .on_unhandled_static_field(
+                                &mut ctx,
+                                "GetStaticShortField",
+                                &cls,
+                                &field,
+                            )
+                            .and_then(|v| v.as_short_coerced())
+                        {
+                            Some(s) => s as i64 as u64,
+                            None => 0,
                         }
                     }
                 }
@@ -1980,7 +2048,10 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Int(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if let Some(v) = vm
+                    .get_static_field(&cls, &field.name)
+                    .and_then(JValue::as_int_coerced)
+                {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2004,14 +2075,18 @@ where
                             objects: &mut vm.objects,
                             package_name: &vm.package_name,
                         };
-                        match vm.handler.on_unhandled_static_field(
-                            &mut ctx,
-                            "GetStaticIntField",
-                            &cls,
-                            &field,
-                        ) {
-                            Some(JValue::Int(i)) => i as i64 as u64,
-                            _ => 0,
+                        match vm
+                            .handler
+                            .on_unhandled_static_field(
+                                &mut ctx,
+                                "GetStaticIntField",
+                                &cls,
+                                &field,
+                            )
+                            .and_then(|v| v.as_int_coerced())
+                        {
+                            Some(i) => i as i64 as u64,
+                            None => 0,
                         }
                     }
                 }
@@ -2023,7 +2098,10 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(JValue::Long(v)) = vm.get_static_field(&cls, &field.name).copied() {
+                if let Some(v) = vm
+                    .get_static_field(&cls, &field.name)
+                    .and_then(JValue::as_long_coerced)
+                {
                     v as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2045,14 +2123,18 @@ where
                             objects: &mut vm.objects,
                             package_name: &vm.package_name,
                         };
-                        match vm.handler.on_unhandled_static_field(
-                            &mut ctx,
-                            "GetStaticLongField",
-                            &cls,
-                            &field,
-                        ) {
-                            Some(JValue::Long(l)) => l as u64,
-                            _ => 0,
+                        match vm
+                            .handler
+                            .on_unhandled_static_field(
+                                &mut ctx,
+                                "GetStaticLongField",
+                                &cls,
+                                &field,
+                            )
+                            .and_then(|v| v.as_long_coerced())
+                        {
+                            Some(l) => l as u64,
+                            None => 0,
                         }
                     }
                 }
@@ -2065,7 +2147,9 @@ where
                 let (vm, _) = get_state(uc.get_data_mut());
                 let cls = vm.resolve_class_name(JObjectRef(x1));
                 if let Some(field) = vm.fields.get(&x2).cloned() {
-                    if let Some(JValue::Float(v)) = vm.get_static_field(&cls, &field.name).copied()
+                    if let Some(v) = vm
+                        .get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_float_coerced)
                     {
                         u64::from(v.to_bits())
                     } else {
@@ -2088,14 +2172,18 @@ where
                                 objects: &mut vm.objects,
                                 package_name: &vm.package_name,
                             };
-                            match vm.handler.on_unhandled_static_field(
-                                &mut ctx,
-                                "GetStaticFloatField",
-                                &cls,
-                                &field,
-                            ) {
-                                Some(JValue::Float(f)) => u64::from(f.to_bits()),
-                                _ => 0,
+                            match vm
+                                .handler
+                                .on_unhandled_static_field(
+                                    &mut ctx,
+                                    "GetStaticFloatField",
+                                    &cls,
+                                    &field,
+                                )
+                                .and_then(|v| v.as_float_coerced())
+                            {
+                                Some(f) => u64::from(f.to_bits()),
+                                None => 0,
                             }
                         }
                     }
@@ -2111,8 +2199,9 @@ where
                 let (vm, _) = get_state(uc.get_data_mut());
                 let cls = vm.resolve_class_name(JObjectRef(x1));
                 if let Some(field) = vm.fields.get(&x2).cloned() {
-                    if let Some(JValue::Double(v)) =
-                        vm.get_static_field(&cls, &field.name).copied()
+                    if let Some(v) = vm
+                        .get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_double_coerced)
                     {
                         v.to_bits()
                     } else {
@@ -2135,14 +2224,18 @@ where
                                 objects: &mut vm.objects,
                                 package_name: &vm.package_name,
                             };
-                            match vm.handler.on_unhandled_static_field(
-                                &mut ctx,
-                                "GetStaticDoubleField",
-                                &cls,
-                                &field,
-                            ) {
-                                Some(JValue::Double(d)) => d.to_bits(),
-                                _ => 0,
+                            match vm
+                                .handler
+                                .on_unhandled_static_field(
+                                    &mut ctx,
+                                    "GetStaticDoubleField",
+                                    &cls,
+                                    &field,
+                                )
+                                .and_then(|v| v.as_double_coerced())
+                            {
+                                Some(d) => d.to_bits(),
+                                None => 0,
                             }
                         }
                     }
@@ -2255,7 +2348,10 @@ where
 
         // 166: ReleaseStringChars / 225: ReleaseStringCritical
         166 | 225 => {
-            get_state(uc.get_data_mut()).0.utf_buffers.remove(&x2);
+            let (vm, mem) = get_state(uc.get_data_mut());
+            if vm.utf_buffers.remove(&x2).is_some() {
+                mem.free_heap(x2);
+            }
             0
         }
 
@@ -2318,10 +2414,10 @@ where
         // 172: NewObjectArray
         172 => {
             let len = (x1 as i32).max(0) as usize;
-            get_state(uc.get_data_mut())
-                .0
-                .objects
-                .add_local(JObject::ObjectArray(vec![JObjectRef(x3); len]))
+            let (vm, _) = get_state(uc.get_data_mut());
+            let elem_cls = vm.resolve_class_name(JObjectRef(x2));
+            vm.objects
+                .add_object_array_with_class(&elem_cls, vec![JObjectRef(x3); len])
                 .0
         }
 
@@ -2371,11 +2467,15 @@ where
         183..=190 | 222 => {
             let (data, buf_addr) = {
                 let (vm, mem) = get_state(uc.get_data_mut());
-                let Some(copy) = vm
-                    .objects
-                    .get(JObjectRef(x1))
-                    .and_then(JObject::to_primitive_bytes)
-                else {
+                let Some(obj) = vm.objects.get(JObjectRef(x1)) else {
+                    let _ = uc.reg_write(RegisterARM64::X0, 0);
+                    return;
+                };
+                if slot != 222 && !obj.matches_primitive_kind(slot - 183) {
+                    let _ = uc.reg_write(RegisterARM64::X0, 0);
+                    return;
+                }
+                let Some(copy) = obj.to_primitive_bytes() else {
                     let _ = uc.reg_write(RegisterARM64::X0, 0);
                     return;
                 };
@@ -2399,7 +2499,15 @@ where
         // 191..=198: Release*ArrayElements / 223: ReleasePrimitiveArrayCritical
         191..=198 | 223 => {
             let mode = x3 as i32;
-            let meta = get_state(uc.get_data_mut()).0.array_buffers.remove(&x2);
+            let meta = if mode == JNI_COMMIT {
+                get_state(uc.get_data_mut())
+                    .0
+                    .array_buffers
+                    .get(&x2)
+                    .copied()
+            } else {
+                get_state(uc.get_data_mut()).0.array_buffers.remove(&x2)
+            };
             if let Some((arr_ref, byte_len)) = meta {
                 if mode != JNI_ABORT && byte_len > 0 {
                     let mut updated = vec![0u8; byte_len];
@@ -2407,60 +2515,131 @@ where
                         if let Some(obj) =
                             get_state(uc.get_data_mut()).0.objects.get_mut(arr_ref)
                         {
-                            obj.write_primitive_bytes(0, &updated);
+                            if slot == 223 || obj.matches_primitive_kind(slot - 191) {
+                                obj.write_primitive_bytes(0, &updated);
+                            }
                         }
                     }
                 }
-                get_state(uc.get_data_mut()).1.free_heap(x2);
+                if mode != JNI_COMMIT {
+                    get_state(uc.get_data_mut()).1.free_heap(x2);
+                }
             }
             0
         }
 
         // 199..=206: Get*ArrayRegion (Boolean..Double)
         199..=206 => {
-            let start = (x2 as i32).max(0) as usize;
-            let len = (x3 as i32).max(0) as usize;
-            let slice = get_state(uc.get_data_mut())
-                .0
-                .objects
-                .get(JObjectRef(x1))
-                .and_then(|obj| {
-                    let elem = obj.primitive_elem_size()?;
-                    let raw = obj.to_primitive_bytes()?;
-                    let byte_start = start.saturating_mul(elem);
-                    let byte_end = byte_start.saturating_add(len.saturating_mul(elem));
-                    raw.get(byte_start..byte_end).map(|s| s.to_vec())
-                });
-            if let Some(data) = slice {
-                if x4 != 0 && !data.is_empty() {
-                    let _ = uc.mem_write(x4, &data);
+            let start_raw = x2 as i32;
+            let len_raw = x3 as i32;
+            let kind_idx = slot - 199;
+            enum RegionResult {
+                Data(Vec<u8>),
+                OutOfBounds(usize),
+                InvalidTarget,
+            }
+            let res = {
+                let (vm, _) = get_state(uc.get_data_mut());
+                match vm.objects.get(JObjectRef(x1)) {
+                    Some(obj) if obj.matches_primitive_kind(kind_idx) => {
+                        let arr_len = obj.array_len().unwrap_or(0);
+                        if start_raw < 0
+                            || len_raw < 0
+                            || (start_raw as usize)
+                                .checked_add(len_raw as usize)
+                                .is_none_or(|end| end > arr_len)
+                        {
+                            RegionResult::OutOfBounds(arr_len)
+                        } else if len_raw == 0 {
+                            RegionResult::Data(Vec::new())
+                        } else if let (Some(elem), Some(raw)) =
+                            (obj.primitive_elem_size(), obj.to_primitive_bytes())
+                        {
+                            let byte_start = (start_raw as usize).saturating_mul(elem);
+                            let byte_end = byte_start
+                                .saturating_add((len_raw as usize).saturating_mul(elem));
+                            raw.get(byte_start..byte_end)
+                                .map(|s| RegionResult::Data(s.to_vec()))
+                                .unwrap_or(RegionResult::OutOfBounds(arr_len))
+                        } else {
+                            RegionResult::InvalidTarget
+                        }
+                    }
+                    _ => RegionResult::InvalidTarget,
                 }
+            };
+            match res {
+                RegionResult::Data(data) => {
+                    if x4 != 0 && !data.is_empty() {
+                        let _ = uc.mem_write(x4, &data);
+                    }
+                }
+                RegionResult::OutOfBounds(arr_len) => {
+                    get_state(uc.get_data_mut()).0.throw_exception_msg(
+                        "java/lang/ArrayIndexOutOfBoundsException",
+                        &format!("start={start_raw}, len={len_raw}, arrayLen={arr_len}"),
+                    );
+                }
+                RegionResult::InvalidTarget => {}
             }
             0
         }
 
         // 207..=214: Set*ArrayRegion (Boolean..Double)
         207..=214 => {
-            let start = (x2 as i32).max(0) as usize;
-            let len = (x3 as i32).max(0) as usize;
-            let elem = get_state(uc.get_data_mut())
-                .0
-                .objects
-                .get(JObjectRef(x1))
-                .and_then(JObject::primitive_elem_size)
-                .unwrap_or(0);
-            let byte_len = len.saturating_mul(elem);
-            if x4 != 0 && byte_len > 0 {
-                let mut src = vec![0u8; byte_len];
-                if uc.mem_read(x4, &mut src).is_ok() {
-                    if let Some(obj) = get_state(uc.get_data_mut())
-                        .0
-                        .objects
-                        .get_mut(JObjectRef(x1))
-                    {
-                        obj.write_primitive_bytes(start, &src);
+            let start_raw = x2 as i32;
+            let len_raw = x3 as i32;
+            let kind_idx = slot - 207;
+            enum SetCheck {
+                Ok { start: usize, byte_len: usize },
+                OutOfBounds(usize),
+                InvalidTarget,
+            }
+            let check = {
+                let (vm, _) = get_state(uc.get_data_mut());
+                match vm.objects.get(JObjectRef(x1)) {
+                    Some(obj) if obj.matches_primitive_kind(kind_idx) => {
+                        let arr_len = obj.array_len().unwrap_or(0);
+                        if start_raw < 0
+                            || len_raw < 0
+                            || (start_raw as usize)
+                                .checked_add(len_raw as usize)
+                                .is_none_or(|end| end > arr_len)
+                        {
+                            SetCheck::OutOfBounds(arr_len)
+                        } else {
+                            let elem = obj.primitive_elem_size().unwrap_or(0);
+                            SetCheck::Ok {
+                                start: start_raw as usize,
+                                byte_len: (len_raw as usize).saturating_mul(elem),
+                            }
+                        }
+                    }
+                    _ => SetCheck::InvalidTarget,
+                }
+            };
+            match check {
+                SetCheck::Ok { start, byte_len } => {
+                    if x4 != 0 && byte_len > 0 {
+                        let mut src = vec![0u8; byte_len];
+                        if uc.mem_read(x4, &mut src).is_ok() {
+                            if let Some(obj) = get_state(uc.get_data_mut())
+                                .0
+                                .objects
+                                .get_mut(JObjectRef(x1))
+                            {
+                                obj.write_primitive_bytes(start, &src);
+                            }
+                        }
                     }
                 }
+                SetCheck::OutOfBounds(arr_len) => {
+                    get_state(uc.get_data_mut()).0.throw_exception_msg(
+                        "java/lang/ArrayIndexOutOfBoundsException",
+                        &format!("start={start_raw}, len={len_raw}, arrayLen={arr_len}"),
+                    );
+                }
+                SetCheck::InvalidTarget => {}
             }
             0
         }
@@ -2675,8 +2854,8 @@ where
         let max_len = vm.jni_tracer.max_str_len;
         let obj_cls = vm
             .objects
-            .get(JObjectRef(obj_raw))
-            .map(|o| o.class_name().to_string())
+            .object_class_name(JObjectRef(obj_raw))
+            .map(str::to_string)
             .unwrap_or_else(|| method.class_name.clone());
         let arg_strs: Vec<String> = args
             .iter()

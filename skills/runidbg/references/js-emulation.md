@@ -17,9 +17,15 @@ const emu = Emu.create({
   searchPaths: ["./libs"],
   device: "pixel8pro",           // pixel5 | pixel8pro | s24ultra | xiaomi14 | custom object
   realClock: false,              // deterministic clock for reproducible diffs
+  timeNs: 1700000000123456789n,  // optional exact ns virtual timestamp (or timeMs / timeSecs)
+  clockStepNs: 1000n,            // per-read monotonic increment in ns (0n = frozen)
   freezeLayout: true,            // isolate host allocs into [host-scratch]
 });
-emu.vfs.setTime(1700000000);
+// Runtime nanosecond clock control (synced across syscalls, HLE libc, and JNI clocks):
+emu.vfs.setTimeNanos(1700000000123456789n); // or emu.vfs.setTime(1700000000)
+emu.vfs.setClockStepNanos(0n);              // freeze clock for exact deterministic replay
+emu.vfs.advanceTimeNanos(5_000_000n);       // fast-forward +5ms
+// emu.vfs.setBootTimeNanos(...); emu.vfs.setRealtimeOffsetNanos(...); emu.vfs.timeInfo();
 emu.diag.enable();
 emu.setLimits({ timeoutMs: 30000, maxInstructions: 0 });
 
@@ -46,8 +52,8 @@ console.log("EnvDiag:", JSON.stringify(emu.diag.report(), null, 2));
 - `missingJni`: `emu.jni.hook("pkg/Class", { method(a, b) { ... } })`
 - Auto-generate stub boilerplate: `console.log(emu.diag.generatePatchJs())`
 
-### Built-in libc Data Symbols (`STT_OBJECT`) & Registered Natives
-Common libc data symbols (`environ`, `__sF`, `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`, `tzname`, `__progname`) are automatically backed by valid RW memory in `HLE_DATA_BASE (0x1020_0000)` (and `getenv()` reads directly from `*environ`), while any unimplemented `STT_OBJECT` receives RW zeroed memory with a `WARN` instead of an executable trampoline. Only defer `.init_array` (`emu.load(so, { runInit: false })`) if a target expects non-zero custom contents in an unimplemented global object.
+### Built-in libc Data Symbols (`STT_OBJECT`), Byte-Exact `zlib`, & Registered Natives
+Common libc data symbols (`environ`, `__sF`, `stdin`/`stdout`/`stderr`, `__stack_chk_guard`, `optind`, `tzname`, `__progname`, `_ctype_`) are automatically backed by valid RW memory in `HLE_DATA_BASE (0x1020_0000)` (and `getenv()` reads directly from `*environ`), while any unimplemented `STT_OBJECT` receives RW zeroed memory with a `WARN` instead of an executable trampoline. Built-in `zlib` HLE (`compress*`, `uncompress*`, `deflate*`, `inflate*`, `crc32`, `adler32`) links vendored stock C `zlib 1.4` (`-DZ_PREFIX`) with Android/Linux gzip `OS_CODE = 0x03`, matching Android `libz.so` byte-for-byte without loading an external `libz.so`. Only defer `.init_array` (`emu.load(so, { runInit: false })`) if a target expects non-zero custom contents in an unimplemented global object.
 
 After `emu.jniOnLoad(mod)`, inspect registered JNI methods directly (including resolved `module` and `offset`):
 ```javascript
@@ -60,7 +66,66 @@ for (const m of emu.jni.registeredNatives()) {
 
 ---
 
-## 2. Full Trace Capture & Offline JS Querying
+## 2. JNI Objects, Arrays (`[B`/`[C`/`[I`/`[J`), Fields, Hooks & Built-in JDK Models
+
+Never intercept raw JNIEnv vtable slots manually for normal fields, arrays, or Java callbacks—use the high-level `emu.jni` APIs directly:
+
+```javascript
+// 1. Create Java arrays & strings (both JS-created and native-created handles share the same ObjectTable)
+const intArr  = emu.jni.newIntArray([10, 20, 30]);
+const charArr = emu.jni.newCharArray("AB中");             // accepts string | Uint16Array | number[]
+const byteArr = emu.jni.newByteArray(new Uint8Array([1, 2, 3]));
+const strRef  = emu.jni.newString("hello");
+
+// 2. Pre-populate instance fields directly in newObject (supports handles, strings, TypedArrays, numbers, booleans, BigInt)
+//    Child object fields are kept alive by container reachability (cascade-reclaimed on parent free) and readable via JNI GetObjectField / Get*Field.
+const inst = emu.jni.newObject("pkg/TargetObj", {
+  j: intArr,                                  // [I handle -> JValue::Object
+  f: "0e",                                    // string -> jstring
+  c: charArr,                                 // [C handle -> jcharArray
+  rawChars: new Uint16Array([0x41, 0x42]),    // TypedArray -> jcharArray ([C)
+  rawBytes: new Uint8Array([0xde, 0xad]),     // TypedArray -> jbyteArray ([B)
+  count: 42,                                  // coerced for GetByte/Char/Short/Int/LongField
+  ratio: 1.5,                                 // coerced for GetFloat/DoubleField
+  flag: true,
+});
+// Or set/update fields explicitly with optional JNI signature (e.g. convert JS string directly to [C):
+emu.jni.setField(inst, "pin", "1234", "[C");
+emu.jni.setStaticField("pkg/Config", "TABLE", "0123456789abcdef", "[C");
+
+// 3. Call registered native instance/static methods and read native-created byte[] / char[] / int[] / long[] / String
+const retRef = emu.jni.callNativeOn(inst, "pkg/TargetObj", "sign", [byteArr]);
+// Equivalent: emu.jni.callNative("pkg/TargetObj", "sign", [byteArr], { this: inst })
+// Or direct pointer call: emu.call(fnPtr, emu.jni.envPtr, inst, byteArr)
+
+// Read native-created NewByteArray / NewCharArray / NewIntArray / NewLongArray / NewStringUTF handles:
+const outBytes = emu.jni.getBytes(retRef);      // Uint8Array | null (also getByteArray(ref) -> number[])
+const outChars = emu.jni.getChars(retRef);      // Uint16Array | null (also getCharArray(ref) -> string)
+const outInts  = emu.jni.getInts(retRef);       // Int32Array | null  (also getIntArray(ref) -> number[])
+const outLongs = emu.jni.getLongs(retRef);      // BigInt64Array | null
+const outStr   = emu.jni.getString(retRef);     // string | null
+// Debug unknown/null handles anytime:
+console.log(emu.jni.describeObject(retRef));    // { ref, className: "[B", kind: "byte[]" } (or null if invalid/released)
+
+// 4. Scoped field vs method hooks (no name collision between same-named field & method)
+emu.jni.hookField("pkg/Config", { "g:[C"() { return "SECRET"; } });   // auto-converts string -> [C
+emu.jni.hookMethod("pkg/TargetObj", {
+  "getKey()[C"() { return "XYZ"; },                                   // ()[C auto-converts string -> [C
+  "getTag()Ljava/lang/String;"() { return "v1"; },
+});
+
+// 5. Auto-load DEX/APK metadata & <clinit> static field/array constants (including [C/[B/[I tables)
+// emu.loadDex("./classes.dex");  // or emu.loadApk("./app.apk");
+```
+
+### Built-in JNI Array & JDK Semantics (No Manual Stubs Needed)
+- **Full primitive & 2D array support**: `New*Array`, `GetArrayLength`, `Get/Release*ArrayElements` (including `JNI_COMMIT` writeback without premature free), `Get/Set*ArrayRegion` (with `ArrayIndexOutOfBoundsException` on negative/OOB ranges), `Get/ReleasePrimitiveArrayCritical`, typed `NewObjectArray` (`[[C`, `[Ljava/lang/String;`), and `Cloneable`/`Serializable` `IsInstanceOf`/`IsAssignableFrom`.
+- **Built-in JDK & Kotlin models**: `String` (`toCharArray`, `getChars`, `getBytes`, `valueOf`/`copyValueOf` including `([CII)` slicing, `new String([C)`/`([CII)`/`([B)`/`([BII)`), `StringBuilder`/`StringBuffer`, `System.arraycopy` (overlap-safe), `Arrays.copyOf`/`copyOfRange`/`equals`/`fill`, `array.clone()`, `ArrayList`/`HashMap`, `Base64`, `Random`, `Date`, `System.currentTimeMillis`/`nanoTime`, `SystemClock.*`, `Settings$Secure`, `kotlin/Lazy`, `kotlin/Pair`/`Triple`, `CollectionsKt`, `StringsKt`.
+- **Troubleshooting `getBytes(ref) === null`**: check `emu.jni.describeObject(ref)` — `getBytes` reads committed `JObject::ByteArray` (`[B`) handles; `NewDirectByteBuffer` objects report `{ className: "java/nio/DirectByteBuffer", kind: "directBuffer" }` (read via `emu.mem.readBytes`), and writes through `GetByteArrayElements` only flush back on `ReleaseByteArrayElements` (`0` or `JNI_COMMIT`).
+
+---
+
+## 3. Full Trace Capture & Offline JS Querying
 
 ```javascript
 // Scope [start, end] to target module; HLE memcpy/memset/malloc/free/rand/srand are still recorded in .ext!
@@ -96,7 +161,7 @@ tr.close();
 
 ---
 
-## 3. Fast Rust-Side Hooks, Online VM Watcher & `good64` Patching
+## 4. Fast Rust-Side Hooks, Online VM Watcher & `good64` Patching
 
 ```javascript
 // 1. Lossless 64-bit register/memory watchpoint (use reg64() & val64 BigInt!)
@@ -131,7 +196,7 @@ emu.mem.inlineJump(mod.base + 0x2000, mod.base + 0x1000);
 
 ---
 
-## 4. `.rtape` Cross-Backend Relay & Time-Travel Debugging
+## 5. `.rtape` Cross-Backend Relay & Time-Travel Debugging
 
 Fast-forward expensive initialization on `dynarmic` or `hypervisor`, save a checkpoint tape, then replay on `unicorn` for full tracing or reverse watchpoints:
 
@@ -158,7 +223,7 @@ tt.close();
 
 ---
 
-## 5. Multi-Core HTTP / JSON-RPC Service Mode
+## 6. Multi-Core HTTP / JSON-RPC Service Mode
 
 Expose an initialized emulator script as a multi-worker local service:
 ```bash

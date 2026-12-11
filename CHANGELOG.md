@@ -2,6 +2,27 @@
 
 All notable changes to `runidbg` and `runidbg-zygisk` are documented in this file.
 
+## [v0.7.0] - 2026-12-11
+
+### JNI Instance Fields, Complete `[C` & Primitive/Object Array Semantics (`src/jni/*`, `src/script/*`, `src/tape.rs`)
+- **`emu.jni.newObject(cls, fields)` & `setField`/`setStaticField` Overhaul**:
+  - Fixed `js_field_val_to_jvalue` so `newObject` pre-populated fields preserve JNI object handles, auto-convert JS strings to `jstring` and `TypedArray`s (`Uint8Array`/`Int8Array` → `[B`, `Uint16Array` → `[C`, `Int16Array` → `[S`, `Int32Array` → `[I`, `BigInt64Array` → `[J`, `Float32Array` → `[F`, `Float64Array` → `[D`), and convert plain JS `Array`s when a JNI array `sig` is provided (including MCP `emu_jni_set_field`).
+  - Preserves large finite doubles (`|n| > 2^53 - 1`) and `-0.0`, propagates throwing JS property getters with full rollback, throws descriptive `Error` on unsupported untyped JS objects/arrays instead of silently writing `NULL`, and relies on `ObjectTable::is_referenced_by_container` + cascade GC (zero leaked `GlobalRef`s on instance fields).
+  - Unified numeric field widening/coercion (`as_*_coerced`) across instance fields, static fields, `on_unhandled_static_field`, and `DefaultJniHandler`.
+- **Complete `[C` (`jcharArray`) & JNI Array Spec Compliance**:
+  - Implemented `JNI_COMMIT` (`mode == 1`) write-back without freeing guest heap buffer across `Release*ArrayElements`, strict per-type array slot validation (`Get*ArrayElements` returns `NULL` on mismatched array types), `Get/Set*ArrayRegion` `ArrayIndexOutOfBoundsException` checks (allowing valid empty `start == len, len == 0` boundaries), and guest heap cleanup in `ReleaseStringChars` / `ReleaseStringCritical`.
+  - Added exact multi-dimensional `ObjectArray` class tracking (e.g., `[[C`, `[[B`, `[Ljava/lang/String;`) via `ObjectTable::object_class_name()` across `GetObjectClass`, `IsInstanceOf`, `IsAssignableFrom`, `JniTracer`, `JsJniHandler`, `describeObject()`, `Object.clone()`, and backward-compatible `.rtape` persistence (optional trailing `"OACN"` block + 2-bit `ReplayEvent::JniCallback` delta bitmask).
+  - Added `Cloneable` / `Serializable` interface inheritance for all array classes, automatic JS string → `jcharArray` return coercion when `hookMethod` targets `(...)[C`, and built-in Java methods: `String.valueOf/copyValueOf([C)` / `([CII)`, `String.getChars`, `System.arraycopy` (overlap-safe), `Arrays.copyOf/copyOfRange/equals/fill` (with canonical `NaN` equality), and `array.clone()`.
+- **AI Agent Skill & Docs (`skills/runidbg/*`, `src/script/runidbg.d.ts`, `README*.md`)**:
+  - Updated `skills/runidbg/` (`SKILL.md`, `references/js-emulation.md`, `references/cli-reference.md`), `runidbg.d.ts`, and READMEs with JNI object/array lifecycle rules, `newObject` / `setField` / `getBytes` / `getCharArray` workflows, nanosecond virtual clock APIs, and accurate `45` MCP tool counts.
+
+## [v0.6.3] - 2026-12-09
+
+### Native macOS Trace GUI, Nanosecond Virtual Clock & Stock C `zlib 1.4` HLE
+- **Native macOS Trace GUI (`gui/macos-app`)**: Added native AppKit/SwiftUI trace viewer & debugger (`RunidbgTraceGUI.app`) backed by `runidbg-ffi`, with timeline/register/memory/taint/decompile/VM panes, `gui_get_context`/`gui_annotate` MCP tools, and dark-mode toolbar polish.
+- **Nanosecond Virtual Clock (`src/os/vfs.rs`, `src/os/syscalls.rs`, `src/loader/hle_libc.rs`, `src/script/*`)**: Added lossless nanosecond virtual clock control (`emu.vfs.setTimeNs` / `advanceTimeNs` / `timeInfo()`, MCP `emu_set_time` / `emu_get_time`), full `clock_gettime` / `clock_getres` / `clock_nanosleep` (`TIMER_ABSTIME`) / `gettimeofday` / `localtime_r` parity, and `.rtape` `"NCLK"` persistence.
+- **Byte-Exact Stock C `zlib 1.4` HLE (`src/loader/hle_zlib.rs`)**: Replaced pure-Rust deflate backend with vendored stock C `zlib 1.4` (`libz-sys`) for byte-exact Android `libz.so` compatibility across `deflate*`/`inflate*`/`compress*`/`uncompress*`/`crc32`/`adler32`/gzip headers and strategies.
+
 ## [v0.6.2] - 2026-12-08
 
 ### On-Device Frida Integration — Dual Mode (Scheme A & Scheme B, Closes #4)
